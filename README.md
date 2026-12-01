@@ -141,6 +141,25 @@ It is a preview: the notes are still built from the full transcript made after
 you stop. Finished lines are also saved next to the recording as
 `<recording>.live.md`, so they survive a crash mid-meeting.
 
+### Stop automatically after silence
+
+```yaml
+auto_stop_minutes: 10         # 0 (default) = never
+```
+
+Ends the recording by itself once neither the mic nor the system audio has
+had sound for that long (Settings → Audio). A minute before stopping, the
+recording view shows a countdown and a desktop notification; press **K** to
+keep recording. The meeting is then processed as usual, with the trailing
+silence cut off first, so there are no minutes of nothing to upload or
+transcribe. (Whisper also tends to invent text in long silence.)
+
+Sound is judged against each leg's own background noise, so a fan or a quiet
+hum still counts as silence, but a single click doesn't count as sound.
+Typing or a noisy room can keep the recording going. Real meetings can have
+quiet breaks of several minutes, so very short timeouts risk ending a meeting
+early.
+
 ## Output
 
 Notes are saved as markdown in `notes/`:
@@ -194,6 +213,7 @@ transcriber: whisper          # whisper | assemblyai
 live_transcription: false     # live transcript while recording
 live_engine: local            # local | assemblyai
 live_local_model: small       # small | large
+auto_stop_minutes: 0          # stop after this many silent minutes (0 = never)
 ```
 
 ## Development

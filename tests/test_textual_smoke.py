@@ -392,3 +392,94 @@ async def test_live_transcription_settings(tmp_path, monkeypatch):
         await pilot.pause()
         assert len(screen.query("#assemblyai-key-input")) == 1
         app.exit()
+
+
+@pytest.mark.asyncio
+async def test_auto_stop_warns_then_stops_and_trims(tmp_path, monkeypatch):
+    """After the warning, K resets the countdown; left alone, the recording stops
+    and is processed with its trailing silence trimmed."""
+    import time
+    from textual.widgets import Static
+    from omascribe.auto_stop import SilenceDetector
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    class Recorder:
+        last_system_silent = False
+        last_mic_silent = False
+
+        def is_recording(self):
+            return True
+
+        def is_healthy(self):
+            return True
+
+        def stop_recording(self):
+            return str(tmp_path / "meeting.wav")
+
+    app = OmascribeApp()
+    processed = []
+    monkeypatch.setattr(app, "process_recording", lambda *a, **kw: processed.append((a, kw)))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.config.auto_stop_minutes = 1
+        app.recorder = Recorder()
+        app.is_recording = True
+        now = time.time()
+        app.recording_start_time = now - 600
+        app.query_one("#main-panels").display = False
+        await app.mount(RecordingView(auto_stop=True))
+        await pilot.pause()
+
+        # 40 s of silence against a 60 s timeout: inside the 30 s warning.
+        app._silence = SilenceDetector(now - 40)
+        app._silence.feed("mic", 0.01, now - 40)
+        app._check_auto_stop()
+        banner = app.query_one("#auto-stop-warning", Static)
+        assert banner.display and "Stopping in 2" in str(banner.render())  # ~20 s left
+        assert app.is_recording
+
+        await pilot.press("k")
+        await pilot.pause()
+        assert not banner.display
+        assert app._silence.silent_for(time.time()) < 2
+
+        # Now 61 s of silence, last sound 300 s into the recording.
+        app._silence = SilenceDetector(now - 300)
+        app._silence.feed("mic", 0.01, now - 300)
+        app._silence.activity(now - 300)
+        app._check_auto_stop()
+        await pilot.pause()
+
+        assert not app.is_recording
+        assert len(processed) == 1
+        args, kwargs = processed[0]
+        assert args[0] == str(tmp_path / "meeting.wav")
+        assert kwargs["trim_after"] == pytest.approx(300 + 10, abs=1)
+        app.exit()
+
+
+@pytest.mark.asyncio
+async def test_k_types_into_notes_instead_of_resetting(tmp_path, monkeypatch):
+    from textual.widgets import TextArea
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    app = OmascribeApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.is_recording = True
+        called = []
+        monkeypatch.setattr(app, "action_keep_recording", lambda: called.append(1))
+        app.query_one("#main-panels").display = False
+        await app.mount(RecordingView(auto_stop=True))
+        await pilot.pause()
+        notes = app.query_one("#user-notes-input", TextArea)
+        notes.focus()
+        await pilot.press("k")
+        await pilot.pause()
+        assert notes.text == "k"
+        assert not called
+        app.is_recording = False
+        app.exit()

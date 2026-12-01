@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Omascribe - Lazygit-inspired TUI redesign."""
 
+import math
 import sys
 import time
 import subprocess
@@ -26,6 +27,7 @@ from omascribe.config import load_config, save_config, AppConfig, validate_confi
 from omascribe.settings import SettingsScreen
 from omascribe.logger import setup_logging, get_logger
 from omascribe.level_meter import MicLevelMeter
+from omascribe.auto_stop import TRIM_PADDING, SilenceDetector, trim_wav, warning_lead
 from omascribe.live_transcriber import (
     LOCAL_MODELS, LiveLeg, LiveTranscriber, assemblyai_backend, ensure_model_async, local_backend,
 )
@@ -44,9 +46,10 @@ class RecordingView(Container):
     
     elapsed_time = reactive(0)  # seconds
 
-    def __init__(self, live: bool = False, **kwargs):
+    def __init__(self, live: bool = False, auto_stop: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.live = live
+        self.auto_stop = auto_stop
 
     def compose(self) -> ComposeResult:
         """Build the recording view UI."""
@@ -60,6 +63,10 @@ class RecordingView(Container):
 
                     # Timer display
                     yield Static("00:00", id="recording-timer")
+
+                    # Countdown shown when auto-stop is about to end the
+                    # recording because nothing has been heard for a while.
+                    yield Static("", id="auto-stop-warning")
 
                     # Audio device info — populated at start_recording with
                     # mic + resolved system sink (so the user can see
@@ -104,7 +111,10 @@ class RecordingView(Container):
                         with ScrollableContainer(id="live-transcript-scroll"):
                             yield Static("[dim]Listening…[/dim]", id="live-transcript")
             
-            yield Static("S  Stop and process    X  Discard    ESC  Leave editor", id="recording-hints")
+            hints = "S  Stop and process    X  Discard    ESC  Leave editor"
+            if self.auto_stop:
+                hints += "    K  Keep recording"
+            yield Static(hints, id="recording-hints")
     
     def watch_elapsed_time(self, time: int) -> None:
         """Update timer display when elapsed_time changes."""
@@ -149,6 +159,9 @@ class RecordingView(Container):
         elif event.key == "x" and not self._has_focused_input():
             event.prevent_default()
             self.app.action_cancel_recording()
+        elif event.key == "k" and not self._has_focused_input():
+            event.prevent_default()
+            self.app.action_keep_recording()
 
     def _has_focused_input(self) -> bool:
         """Check if any text input widget within this view has focus."""
@@ -933,6 +946,15 @@ class OmascribeApp(App):
         height: 1fr;
     }
     
+    #auto-stop-warning {
+        display: none;
+        text-align: center;
+        text-style: bold;
+        color: $warning;
+        margin-bottom: 1;
+        width: 100%;
+    }
+
     #live-transcript-label {
         color: $text-muted;
         margin: 1 0;
@@ -988,6 +1010,8 @@ class OmascribeApp(App):
         Binding("i", "import_recording", "Import", show=True),
         Binding("s", "stop_recording", "Stop", show=False, priority=True),
         Binding("x", "cancel_recording", "Cancel", show=False, priority=True),
+        # Not priority: while typing notes, "k" must reach the text area.
+        Binding("k", "keep_recording", "Keep recording", show=False),
         Binding("o", "open_in_editor", "Open", show=True),
         Binding("c", "copy_to_clipboard", "Copy", show=True),
         Binding("p", "copy_path", "Copy Path", show=True),
@@ -1048,6 +1072,11 @@ class OmascribeApp(App):
         self._live: Optional[LiveTranscriber] = None
         self._live_dirty = False
         self._live_interval = None
+        # Auto-stop on silence (config.auto_stop_minutes). The detector is fed
+        # by the level meters; the 1 s timer tick decides.
+        self._silence: Optional[SilenceDetector] = None
+        self._auto_stop_warned = False
+        self._pending_trim: Optional[float] = None
         # Updates per second from the meter thread are >> our redraw budget.
         # We coalesce to ~10 Hz by tracking the last render timestamp.
         self._last_level_render = 0.0
@@ -1321,7 +1350,7 @@ class OmascribeApp(App):
             # Same as start_recording: don't allow starting a new pipeline
             # while one is already running.
             return not self.is_recording and not self.is_processing
-        elif action in ["stop_recording", "cancel_recording"]:
+        elif action in ["stop_recording", "cancel_recording", "keep_recording"]:
             return self.is_recording
         elif action == "retry_job":
             job_item = self._highlighted_job_item()
@@ -1381,6 +1410,9 @@ class OmascribeApp(App):
                     timeout=12,
                 )
                 self.action_stop_recording()
+                return
+            self._check_auto_stop()
+            if not self.is_recording:
                 return
             elapsed = int(time.time() - self.recording_start_time)
             duration_str = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
@@ -1532,6 +1564,8 @@ class OmascribeApp(App):
 
     def _render_level(self, level: float) -> None:
         """Render the mic level-meter bar. Called from the meter thread."""
+        if self._silence is not None:
+            self._silence.feed("mic", level, time.time())
         if level > self._peak_mic_level:
             self._peak_mic_level = level
         self._maybe_log_peaks()
@@ -1557,6 +1591,8 @@ class OmascribeApp(App):
 
     def _render_system_level(self, level: float) -> None:
         """Render the system-audio level-meter bar. Called from the meter thread."""
+        if self._silence is not None:
+            self._silence.feed("system", level, time.time())
         if level > self._peak_system_level:
             self._peak_system_level = level
         self._maybe_log_peaks()
@@ -1706,6 +1742,61 @@ class OmascribeApp(App):
     def _mark_live_dirty(self) -> None:
         """Called from worker threads; rendering happens on the UI interval."""
         self._live_dirty = True
+        # Recognised words mean someone is talking, whatever the meters say.
+        if self._silence is not None:
+            self._silence.activity(time.time())
+
+    def _check_auto_stop(self) -> None:
+        """Warn, then stop, once no leg has had sound for auto_stop_minutes."""
+        if self._silence is None or not self.is_recording:
+            return
+        now = time.time()
+        timeout = self.config.auto_stop_minutes * 60
+        silent = self._silence.silent_for(now)
+        if silent >= timeout:
+            minutes = self.config.auto_stop_minutes
+            logger.info(f"auto-stop: no sound for {silent:.0f}s; stopping")
+            if self.recording_start_time is not None:
+                self._pending_trim = self._silence.last_activity - self.recording_start_time + TRIM_PADDING
+            self.notify(f"Stopped after {minutes} min of silence. Processing the recording.",
+                        severity="warning", timeout=15)
+            notify_desktop(f"Recording stopped after {minutes} min of silence", glyph="󰏤")
+            self.action_stop_recording()
+            return
+        if silent >= timeout - warning_lead(timeout):
+            remaining = math.ceil(timeout - silent)
+            self._set_auto_stop_warning(
+                f"No sound for {int(silent // 60)}:{int(silent % 60):02d}. "
+                f"Stopping in {remaining}s. Press K to keep recording."
+            )
+            if not self._auto_stop_warned:
+                self._auto_stop_warned = True
+                logger.info(f"auto-stop: warning, stopping in {remaining}s")
+                self.notify(f"No sound detected. Recording stops in {remaining}s; press K to keep it going.",
+                            severity="warning", timeout=10)
+                notify_desktop(f"No sound detected. Recording stops in {remaining}s.",
+                               urgency="critical", glyph="󰏤")
+        elif self._auto_stop_warned:
+            self._auto_stop_warned = False
+            self._set_auto_stop_warning("")
+
+    def _set_auto_stop_warning(self, text: str) -> None:
+        try:
+            banner = self.query_one(RecordingView).query_one("#auto-stop-warning", Static)
+            banner.update(text)
+            banner.display = bool(text)
+        except Exception:
+            pass
+
+    def action_keep_recording(self) -> None:
+        """Reset the silence countdown (the user is still here)."""
+        if self._silence is None or not self.is_recording:
+            return
+        self._silence.activity(time.time())
+        if self._auto_stop_warned:
+            self._auto_stop_warned = False
+            self._set_auto_stop_warning("")
+            self.notify("Still recording", severity="information")
 
     def _live_status(self, message: str, severity: str) -> None:
         """Called from worker threads with problems worth showing."""
@@ -1824,7 +1915,9 @@ class OmascribeApp(App):
                 # Now swap UI to recording view
                 main_panels = self.query_one("#main-panels", Container)
                 main_panels.display = False
-                recording_view = RecordingView(live=self.config.live_transcription)
+                recording_view = RecordingView(
+                    live=self.config.live_transcription, auto_stop=self.config.auto_stop_minutes > 0,
+                )
                 self.mount(recording_view)
 
                 self._write_desktop_status("recording", duration="00:00")
@@ -1855,6 +1948,11 @@ class OmascribeApp(App):
                 # Start the live level meters (mic + system audio).
                 # Real-time visual feedback that audio is actually arriving
                 # — and CRUCIALLY that system-audio capture isn't silent.
+                self._auto_stop_warned = False
+                self._pending_trim = None
+                self._silence = (
+                    SilenceDetector(time.time()) if self.config.auto_stop_minutes > 0 else None
+                )
                 self._start_level_meter()
                 self._start_live_transcript()
 
@@ -1913,6 +2011,8 @@ class OmascribeApp(App):
                 self._routing_refresh_interval = None
             self._stop_level_meter()
             self._stop_live_transcript(discard=True)
+            self._silence = None
+            self._pending_trim = None
 
             # Discard recording (kills processes, deletes files, no ffmpeg mix)
             self.recorder.cancel_recording()
@@ -1978,6 +2078,8 @@ class OmascribeApp(App):
                     self._routing_refresh_interval = None
                 self._stop_level_meter()
                 self._stop_live_transcript()
+                self._silence = None
+                trim_after, self._pending_trim = self._pending_trim, None
 
                 # Stop recording
                 audio_path = self.recorder.stop_recording()
@@ -2039,7 +2141,7 @@ class OmascribeApp(App):
                 # Process in background
                 self.notify("Processing recording...", severity="information")
                 notify_desktop("Recording stopped. Transcription is processing.", glyph="󰄬")
-                self.process_recording(audio_path, meeting_title, user_notes)
+                self.process_recording(audio_path, meeting_title, user_notes, trim_after=trim_after)
                 
             except Exception as e:
                 logger.error(f"Failed to stop recording: {e}", exc_info=True)
@@ -2066,8 +2168,13 @@ class OmascribeApp(App):
                 notify_desktop("Recording could not be stopped. Open the app for details.", urgency="critical")
     
     @work(exclusive=True, thread=True)
-    def process_recording(self, audio_path: str, meeting_title: Optional[str] = None, user_notes: str = "") -> None:
-        """Process recording in background thread."""
+    def process_recording(self, audio_path: str, meeting_title: Optional[str] = None, user_notes: str = "",
+                          trim_after: Optional[float] = None) -> None:
+        """Process recording in background thread.
+
+        ``trim_after`` (seconds) cuts the trailing silence of an auto-stopped
+        recording before anything else sees the file.
+        """
         logger.info(f"Processing recording: {audio_path}")
         try:
             self._current_job_id = jobs.create_job(audio_path, meeting_title, user_notes)
@@ -2075,6 +2182,11 @@ class OmascribeApp(App):
             logger.warning(f"Could not register transcription job: {exc}")
             self._current_job_id = None
         self.call_from_thread(self.refresh_jobs)
+        if trim_after is not None:
+            # Atomic replace: a crash here leaves the whole recording, and
+            # the job registered above can still be retried.
+            self.call_from_thread(self._set_processing_stage, "󰏤  Trimming trailing silence…")
+            trim_wav(Path(audio_path), trim_after)
         try:
             engine = self.transcriber.describe()
             if self.config.transcriber == "whisper":

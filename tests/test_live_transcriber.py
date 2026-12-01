@@ -407,3 +407,10 @@ def test_load_recognizer_starts_download_and_asks_to_retry(tmp_path, monkeypatch
     assert not info.value.fatal
     assert "440 MB" in info.value.notice
     assert started.wait(2)
+
+
+def test_auto_stop_minutes_validation():
+    assert AppConfig().auto_stop_minutes == 0
+    assert validate_config(AppConfig(ai_provider="none", auto_stop_minutes=5))[0]
+    for bad in (-1, 2.5, True, "5"):
+        assert not validate_config(AppConfig(ai_provider="none", auto_stop_minutes=bad))[0]

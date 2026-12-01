@@ -49,6 +49,9 @@ class AppConfig:
     live_engine: str = "local"
     # Local model: "small" (~100 MB, light) or "large" (~440 MB, punctuated).
     live_local_model: str = "small"
+    # Stop recording by itself after this many minutes without sound on any
+    # leg (0 = never). Trailing silence is trimmed before transcribing.
+    auto_stop_minutes: int = 0
     notes_dir: str = "notes"
     recordings_dir: str = "recordings"
     transcripts_dir: str = "transcripts"
@@ -204,6 +207,9 @@ def validate_config(config: AppConfig) -> tuple[bool, Optional[str]]:
             return False, f"Invalid {field}: expected text"
     if not isinstance(config.recording_retention_days, int) or isinstance(config.recording_retention_days, bool):
         return False, "Invalid recording_retention_days: expected an integer"
+    if (not isinstance(config.auto_stop_minutes, int) or isinstance(config.auto_stop_minutes, bool)
+            or config.auto_stop_minutes < 0):
+        return False, "Invalid auto_stop_minutes: expected a whole number of minutes (0 = off)"
     if not isinstance(config.live_transcription, bool):
         return False, "Invalid live_transcription: expected true or false"
     if config.live_engine not in ("local", "assemblyai"):

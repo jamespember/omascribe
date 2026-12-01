@@ -1040,6 +1040,27 @@ class SettingsScreen(Screen):
 
         widgets.append(Static(""))
 
+        # Auto-stop on silence
+        widgets.append(Static("Stop automatically after silence", classes="settings-label"))
+        current_auto = self.config.get("auto_stop_minutes", 0) or 0
+        for minutes in (0, 5, 10, 15, 30):
+            is_current = minutes == current_auto
+            label = "Never" if minutes == 0 else f"After {minutes} min with no sound"
+            btn = Button(f"{'●' if is_current else '○'} {label}", id=f"autostop-{minutes}",
+                         variant="primary" if is_current else "default")
+            btn.auto_stop_minutes = minutes
+            widgets.append(btn)
+        if current_auto and current_auto not in (5, 10, 15, 30):
+            widgets.append(Static(f"  → Currently {current_auto} min (set in config.yaml)", classes="settings-hint"))
+        widgets.append(Static(
+            "  → Warns a minute before stopping (K keeps recording), then processes the meeting "
+            "with the trailing silence trimmed. Meetings can have quiet breaks of several minutes, "
+            "so 10 min is a safe choice. A noisy room may never count as silent.",
+            classes="settings-hint",
+        ))
+
+        widgets.append(Static(""))
+
         # Microphone device
         widgets.append(Static("Microphone", classes="settings-label"))
         try:
@@ -1223,6 +1244,11 @@ class SettingsScreen(Screen):
             if hasattr(event.button, "mode_id"):
                 self.config["recording_mode"] = event.button.mode_id
                 await self.refresh_content()
+
+        # Audio: auto-stop on silence
+        elif button_id and button_id.startswith("autostop-"):
+            self.config["auto_stop_minutes"] = event.button.auto_stop_minutes
+            await self.refresh_content()
 
         # Audio: mic device
         elif button_id and button_id.startswith("micdev-"):
