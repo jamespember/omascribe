@@ -322,3 +322,64 @@ async def test_unfinished_transcriptions_listed_and_dismissable(tmp_path, monkey
         await pilot.pause()
         assert [j["id"] for j in jobs.list_jobs()] == [running]
         app.exit()
+
+
+@pytest.mark.asyncio
+async def test_live_transcript_panel_renders_turns(tmp_path, monkeypatch):
+    """Turns from the live transcriber show up in the recording view, partials included."""
+    import json
+    from textual.widgets import Static
+    from omascribe.live_transcriber import LiveLeg, LiveTranscriber
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    app = OmascribeApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.query_one("#main-panels").display = False
+        await app.mount(RecordingView(live=True))
+        await pilot.pause()
+
+        app._live = LiveTranscriber("k", [LiveLeg("You", None), LiveLeg("Them", None)],
+                                    on_update=app._mark_live_dirty)
+        them = app._live.make_stream(1, 1, offset=0.0)
+        them.handle_message({"type": "Turn", "turn_order": 0, "transcript": "Can you [hear] me?",
+                             "end_of_turn": True, "words": [{"start": 61000, "end": 62000}]})
+        you = app._live.make_stream(0, 1, offset=0.0)
+        you.handle_message({"type": "Turn", "turn_order": 0, "transcript": "Yes I",
+                            "end_of_turn": False, "words": [{"start": 63000, "end": 63500}]})
+        app._render_live_transcript()
+        await pilot.pause()
+
+        text = str(app.query_one("#live-transcript", Static).render())
+        assert "01:01 Them: Can you [hear] me?" in text
+        assert "01:03 You: Yes I" in text
+
+        app._stop_live_transcript()
+        assert app._live is None
+        app.exit()
+
+
+@pytest.mark.asyncio
+async def test_live_transcription_toggle_shows_key_input_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    app = OmascribeApp()
+    async with app.run_test(size=(120, 60)) as pilot:
+        await pilot.pause()
+        await pilot.press(",")
+        await pilot.pause()
+        screen = app.screen
+        screen.query_one("#transcriber-whisper").press()
+        await pilot.pause()
+        assert not screen.query("#assemblyai-key-input")
+        screen.query_one("#live-transcription-toggle").press()
+        await pilot.pause()
+        assert screen.config["live_transcription"] is True
+        assert len(screen.query("#assemblyai-key-input")) == 1
+        screen.query_one("#transcriber-assemblyai").press()
+        await pilot.pause()
+        assert len(screen.query("#assemblyai-key-input")) == 1
+        app.exit()

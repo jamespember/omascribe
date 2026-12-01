@@ -17,14 +17,16 @@ from textual.binding import Binding
 from textual.reactive import reactive
 from textual.screen import Screen, ModalScreen
 from textual import work
+from rich.markup import escape
 
 from omascribe.recorder import AudioRecorder, list_active_sink_inputs
-from omascribe.transcriber import build_transcriber, format_segments
+from omascribe.transcriber import build_transcriber, format_segments, format_timestamp
 from omascribe.note_maker import NoteMaker
 from omascribe.config import load_config, save_config, AppConfig, validate_config
 from omascribe.settings import SettingsScreen
 from omascribe.logger import setup_logging, get_logger
 from omascribe.level_meter import MicLevelMeter
+from omascribe.live_transcriber import LiveLeg, LiveTranscriber
 from omascribe.audio_test_screen import AudioTestScreen
 from omascribe.desktop import clear_status, notify_desktop, write_status
 from omascribe import jobs
@@ -39,7 +41,11 @@ class RecordingView(Container):
     """Full-screen view shown during active recording."""
     
     elapsed_time = reactive(0)  # seconds
-    
+
+    def __init__(self, live: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self.live = live
+
     def compose(self) -> ComposeResult:
         """Build the recording view UI."""
         with Vertical(id="recording-container"):
@@ -90,6 +96,11 @@ class RecordingView(Container):
                     # User notes area
                     yield Static("Your Notes:", id="notes-label")
                     yield TextArea(id="user-notes-input", language="markdown")
+
+                    if self.live:
+                        yield Static("Live transcript:", id="live-transcript-label")
+                        with ScrollableContainer(id="live-transcript-scroll"):
+                            yield Static("[dim]Listening…[/dim]", id="live-transcript")
             
             yield Static("S  Stop and process    X  Discard    ESC  Leave editor", id="recording-hints")
     
@@ -920,6 +931,18 @@ class OmascribeApp(App):
         height: 1fr;
     }
     
+    #live-transcript-label {
+        color: $text-muted;
+        margin: 1 0;
+    }
+
+    #live-transcript-scroll {
+        width: 100%;
+        height: 1fr;
+        border: solid $text-muted 40%;
+        padding: 0 1;
+    }
+
     #recording-hints {
         text-align: center;
         color: $text-muted;
@@ -1018,6 +1041,11 @@ class OmascribeApp(App):
         self._jobs_interval = None
         self._level_meter: Optional[MicLevelMeter] = None
         self._system_level_meter: Optional[MicLevelMeter] = None
+        # Live transcript preview (AssemblyAI streaming), when enabled. The
+        # worker threads only set _live_dirty; a UI-side interval renders.
+        self._live: Optional[LiveTranscriber] = None
+        self._live_dirty = False
+        self._live_interval = None
         # Updates per second from the meter thread are >> our redraw budget.
         # We coalesce to ~10 Hz by tracking the last render timestamp.
         self._last_level_render = 0.0
@@ -1131,6 +1159,7 @@ class OmascribeApp(App):
         # Always stop the level meter on shutdown so its parec subprocess
         # doesn't outlive the TUI.
         self._stop_level_meter()
+        self._stop_live_transcript()
         clear_status()
     
     @staticmethod
@@ -1609,6 +1638,101 @@ class OmascribeApp(App):
                     logger.debug(f"level-meter: error stopping {attr}: {exc}")
                 setattr(self, attr, None)
 
+    def _start_live_transcript(self) -> None:
+        """Start the live transcript preview, if enabled. Never blocks recording."""
+        if not self.config.live_transcription or self._live is not None or self.recorder is None:
+            return
+        mode = self.config.recording_mode
+        mic = LiveLeg(speaker=None, device=self.config.mic_device or None)
+        sink = self.recorder.resolved_system_sink or self.config.system_device or None
+        # Without a monitor the "system" leg would silently fall back to the
+        # default source, i.e. the mic, and transcribe you twice.
+        system = LiveLeg(speaker=None, device=f"{sink}.monitor") if sink else None
+        if mode == "combined":
+            mic.speaker = "You"
+            legs = [mic]
+            if system is not None:
+                system.speaker = "Them"
+                legs.append(system)
+        elif mode == "system":
+            legs = [system] if system is not None else []
+        else:
+            legs = [mic]
+        if not legs:
+            self._show_live_status("No system audio source to transcribe")
+            return
+
+        current = self.recorder.current_file
+        sidecar = Path(current).with_suffix(".live.md") if current else None
+        api_key = self.config.assemblyai_api_key or os.getenv("ASSEMBLYAI_API_KEY") or ""
+        self._live = LiveTranscriber(
+            api_key, legs, on_update=self._mark_live_dirty, on_status=self._live_status, sidecar=sidecar,
+        )
+        logger.info(f"live: starting with legs={[(l.speaker, l.device) for l in legs]}, sidecar={sidecar}")
+        self._live.start()
+        self._live_interval = self.set_interval(0.5, self._render_live_transcript)
+
+    def _stop_live_transcript(self, discard: bool = False) -> None:
+        if self._live_interval is not None:
+            self._live_interval.stop()
+            self._live_interval = None
+        live, self._live = self._live, None
+        if live is None:
+            return
+        try:
+            # Final turns keep flushing to the sidecar in the background.
+            if discard:
+                live.discard()
+            else:
+                live.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"live: error stopping: {exc}")
+
+    def _mark_live_dirty(self) -> None:
+        """Called from worker threads; rendering happens on the UI interval."""
+        self._live_dirty = True
+
+    def _live_status(self, message: str, severity: str) -> None:
+        """Called from worker threads with problems worth showing."""
+        def _show():
+            self.notify(message, severity=severity, timeout=8)
+            if self._live is not None and not self._live.lines():
+                self._show_live_status(message)
+        try:
+            self.call_from_thread(_show)
+        except Exception:
+            pass
+
+    def _show_live_status(self, message: str) -> None:
+        try:
+            view = self.query_one(RecordingView)
+            view.query_one("#live-transcript", Static).update(f"[dim]{escape(message)}[/dim]")
+        except Exception:
+            pass
+
+    def _render_live_transcript(self) -> None:
+        if not self._live_dirty or self._live is None:
+            return
+        self._live_dirty = False
+        lines = self._live.lines()
+        if not lines:
+            return
+        rendered = []
+        for line in lines:
+            speaker = f"[b]{escape(line.speaker)}:[/b] " if line.speaker else ""
+            text = escape(line.text) if line.final else f"[dim italic]{escape(line.text)}[/dim italic]"
+            rendered.append(f"[dim]{format_timestamp(line.start)}[/dim] {speaker}{text}")
+        try:
+            view = self.query_one(RecordingView)
+            scroll = view.query_one("#live-transcript-scroll", ScrollableContainer)
+            # Follow the newest text unless the user scrolled up to reread.
+            follow = scroll.scroll_y >= scroll.max_scroll_y - 1
+            view.query_one("#live-transcript", Static).update("\n".join(rendered))
+            if follow:
+                scroll.call_after_refresh(scroll.scroll_end, animate=False)
+        except Exception:
+            pass
+
     # Audio extensions accepted by import_recording. These are the ones ffmpeg
     # reads without extra codecs on a stock install, plus mp4 because Zoom /
     # Teams recordings arrive as .mp4 with an audio track.
@@ -1685,7 +1809,7 @@ class OmascribeApp(App):
                 # Now swap UI to recording view
                 main_panels = self.query_one("#main-panels", Container)
                 main_panels.display = False
-                recording_view = RecordingView()
+                recording_view = RecordingView(live=self.config.live_transcription)
                 self.mount(recording_view)
 
                 self._write_desktop_status("recording", duration="00:00")
@@ -1717,6 +1841,7 @@ class OmascribeApp(App):
                 # Real-time visual feedback that audio is actually arriving
                 # — and CRUCIALLY that system-audio capture isn't silent.
                 self._start_level_meter()
+                self._start_live_transcript()
 
                 # Refresh the "what is playing right now" list every 3 seconds
                 # so the user can see when meeting participants start/stop
@@ -1772,6 +1897,7 @@ class OmascribeApp(App):
                 self._routing_refresh_interval.stop()
                 self._routing_refresh_interval = None
             self._stop_level_meter()
+            self._stop_live_transcript(discard=True)
 
             # Discard recording (kills processes, deletes files, no ffmpeg mix)
             self.recorder.cancel_recording()
@@ -1836,6 +1962,7 @@ class OmascribeApp(App):
                     self._routing_refresh_interval.stop()
                     self._routing_refresh_interval = None
                 self._stop_level_meter()
+                self._stop_live_transcript()
 
                 # Stop recording
                 audio_path = self.recorder.stop_recording()

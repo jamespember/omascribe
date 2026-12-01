@@ -41,6 +41,10 @@ class AppConfig:
     # privacy-first CPU pipeline and dodges broken-CUDA-wheel crashes like
     # "no kernel image is available for execution on the device".
     whisper_device: str = "cpu"
+    # Show a live transcript while recording (AssemblyAI streaming). Off by
+    # default: it is billed separately from the transcript made after
+    # stopping, which stays the one notes are built from.
+    live_transcription: bool = False
     notes_dir: str = "notes"
     recordings_dir: str = "recordings"
     transcripts_dir: str = "transcripts"
@@ -196,6 +200,8 @@ def validate_config(config: AppConfig) -> tuple[bool, Optional[str]]:
             return False, f"Invalid {field}: expected text"
     if not isinstance(config.recording_retention_days, int) or isinstance(config.recording_retention_days, bool):
         return False, "Invalid recording_retention_days: expected an integer"
+    if not isinstance(config.live_transcription, bool):
+        return False, "Invalid live_transcription: expected true or false"
 
     # Validate AI provider
     valid_providers = ["openai", "anthropic", "openrouter", "assemblyai", "deepinfra", "copilot", "claude-code", "local", "none"]

@@ -617,7 +617,20 @@ class SettingsScreen(Screen):
                 widgets.append(Static(f"  → {desc}", classes="settings-hint"))
         if current_transcriber == "assemblyai" and current_provider != "assemblyai":
             widgets.extend(self.render_assemblyai_key_input())
-        
+
+        live = bool(self.config.get("live_transcription", False))
+        widgets.append(Static(""))  # Spacer
+        widgets.append(Static("Live transcript while recording", classes="settings-label"))
+        widgets.append(Button(f"{'●' if live else '○'} {'On' if live else 'Off'}", id="live-transcription-toggle",
+                              variant="primary" if live else "default"))
+        widgets.append(Static(
+            "  → Streams audio to AssemblyAI (uses the AssemblyAI key), billed separately. "
+            "Notes still come from the full transcript made after you stop.",
+            classes="settings-hint",
+        ))
+        if live and current_transcriber != "assemblyai" and current_provider != "assemblyai":
+            widgets.extend(self.render_assemblyai_key_input())
+
         return widgets
     
     def render_openai_settings(self) -> list:
@@ -1149,6 +1162,10 @@ class SettingsScreen(Screen):
                     self.config["ai_model"] = self.config.get("ollama_model") or "llama3.2:3b"
                 await self.refresh_content()
         
+        elif button_id == "live-transcription-toggle":
+            self.config["live_transcription"] = not bool(self.config.get("live_transcription", False))
+            await self.refresh_content()
+
         # Transcription backend
         elif button_id and button_id.startswith("transcriber-"):
             if hasattr(event.button, "transcriber_id"):

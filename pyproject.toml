@@ -42,6 +42,7 @@ whisper = ["openai-whisper>=20231117"]
 # LLM Gateway, which speaks the OpenAI chat-completions API.
 assemblyai = [
     "requests>=2.31",
+    "websocket-client>=1.6",
     "openai>=1.0.0",
 ]
 openai = ["openai>=1.0.0"]
@@ -56,6 +57,7 @@ cloud = [
 all = [
     "openai-whisper>=20231117",
     "requests>=2.31",
+    "websocket-client>=1.6",
     "openai>=1.0.0",
     "anthropic>=0.18.0",
     "openrouter>=0.1.0",

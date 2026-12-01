@@ -113,6 +113,23 @@ pip install -e ".[assemblyai]"     # cloud transcription only
 pip install -e ".[all]"            # everything, including Whisper (what setup.sh installs)
 ```
 
+### Live transcript while recording
+
+```yaml
+live_transcription: true      # default false
+```
+
+Shows the transcript as the meeting happens, in a panel under your notes
+(Settings → AI → Live transcript). It streams audio to AssemblyAI's real-time
+API with the same AssemblyAI key, whichever transcriber you use, and is billed
+separately. In combined mode the mic and system legs are transcribed apart, so
+lines are labelled **You** and **Them**. If the connection drops it reconnects
+by itself, and the recording is never affected.
+
+It is a preview: the notes are still built from the full transcript made after
+you stop. Finished lines are also saved next to the recording as
+`<recording>.live.md`, so they survive a crash mid-meeting.
+
 ## Output
 
 Notes are saved as markdown in `notes/`:
@@ -163,6 +180,7 @@ editor: nvim
 notes_dir: notes
 transcripts_dir: transcripts
 transcriber: whisper          # whisper | assemblyai
+live_transcription: false     # live transcript while recording (AssemblyAI streaming)
 ```
 
 ## Development
