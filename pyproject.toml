@@ -45,6 +45,8 @@ assemblyai = [
     "websocket-client>=1.6",
     "openai>=1.0.0",
 ]
+# Free, offline live transcript while recording (sherpa-onnx, CPU, no torch).
+live = ["sherpa-onnx>=2.0"]
 openai = ["openai>=1.0.0"]
 anthropic = ["anthropic>=0.18.0"]
 openrouter = ["openrouter>=0.1.0"]
@@ -58,6 +60,7 @@ all = [
     "openai-whisper>=20231117",
     "requests>=2.31",
     "websocket-client>=1.6",
+    "sherpa-onnx>=2.0",
     "openai>=1.0.0",
     "anthropic>=0.18.0",
     "openrouter>=0.1.0",

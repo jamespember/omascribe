@@ -329,7 +329,7 @@ async def test_live_transcript_panel_renders_turns(tmp_path, monkeypatch):
     """Turns from the live transcriber show up in the recording view, partials included."""
     import json
     from textual.widgets import Static
-    from omascribe.live_transcriber import LiveLeg, LiveTranscriber
+    from omascribe.live_transcriber import LiveLeg, LiveTranscriber, assemblyai_backend
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
@@ -341,7 +341,7 @@ async def test_live_transcript_panel_renders_turns(tmp_path, monkeypatch):
         await app.mount(RecordingView(live=True))
         await pilot.pause()
 
-        app._live = LiveTranscriber("k", [LiveLeg("You", None), LiveLeg("Them", None)],
+        app._live = LiveTranscriber([LiveLeg("You", None), LiveLeg("Them", None)], assemblyai_backend("k"),
                                     on_update=app._mark_live_dirty)
         them = app._live.make_stream(1, 1, offset=0.0)
         them.handle_message({"type": "Turn", "turn_order": 0, "transcript": "Can you [hear] me?",
@@ -362,7 +362,8 @@ async def test_live_transcript_panel_renders_turns(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live_transcription_toggle_shows_key_input_once(tmp_path, monkeypatch):
+async def test_live_transcription_settings(tmp_path, monkeypatch):
+    """Local is the default engine and needs no key; AssemblyAI shows the key input exactly once."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
 
@@ -378,6 +379,14 @@ async def test_live_transcription_toggle_shows_key_input_once(tmp_path, monkeypa
         screen.query_one("#live-transcription-toggle").press()
         await pilot.pause()
         assert screen.config["live_transcription"] is True
+        assert screen.config.get("live_engine", "local") == "local"
+        assert not screen.query("#assemblyai-key-input")
+        screen.query_one("#live-model-large").press()
+        await pilot.pause()
+        assert screen.config["live_local_model"] == "large"
+        screen.query_one("#live-engine-assemblyai").press()
+        await pilot.pause()
+        assert screen.config["live_engine"] == "assemblyai"
         assert len(screen.query("#assemblyai-key-input")) == 1
         screen.query_one("#transcriber-assemblyai").press()
         await pilot.pause()

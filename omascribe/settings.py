@@ -18,6 +18,7 @@ from omascribe.ollama_utils import (
     check_ollama_installed
 )
 from omascribe.recorder import list_input_devices, list_output_devices
+from omascribe.live_transcriber import LOCAL_MODELS, model_installed
 
 
 class InstallingModelScreen(ModalScreen):
@@ -624,12 +625,36 @@ class SettingsScreen(Screen):
         widgets.append(Button(f"{'●' if live else '○'} {'On' if live else 'Off'}", id="live-transcription-toggle",
                               variant="primary" if live else "default"))
         widgets.append(Static(
-            "  → Streams audio to AssemblyAI (uses the AssemblyAI key), billed separately. "
-            "Notes still come from the full transcript made after you stop.",
+            "  → Notes still come from the full transcript made after you stop.",
             classes="settings-hint",
         ))
-        if live and current_transcriber != "assemblyai" and current_provider != "assemblyai":
-            widgets.extend(self.render_assemblyai_key_input())
+        if live:
+            engine = self.config.get("live_engine", "local")
+            for engine_id, name in [("local", "Local (free, offline, uses CPU)"),
+                                    ("assemblyai", "AssemblyAI (cloud, billed per hour)")]:
+                is_current = engine_id == engine
+                btn = Button(f"{'●' if is_current else '○'} {name}", id=f"live-engine-{engine_id}",
+                             variant="primary" if is_current else "default")
+                btn.live_engine = engine_id
+                widgets.append(btn)
+            if engine == "local":
+                current_model = self.config.get("live_local_model", "small")
+                for model in LOCAL_MODELS.values():
+                    is_current = model.key == current_model
+                    btn = Button(f"{'●' if is_current else '○'} {model.label}", id=f"live-model-{model.key}",
+                                 variant="primary" if is_current else "default")
+                    btn.live_model = model.key
+                    widgets.append(btn)
+                model = LOCAL_MODELS.get(current_model, LOCAL_MODELS["small"])
+                state = ("downloaded" if model_installed(model)
+                         else f"~{model.size_mb} MB download, starts when you save")
+                widgets.append(Static(f"  → Model {state}. Audio never leaves this machine.",
+                                      classes="settings-hint"))
+            else:
+                widgets.append(Static("  → Streams audio to AssemblyAI with the AssemblyAI key.",
+                                      classes="settings-hint"))
+                if current_transcriber != "assemblyai" and current_provider != "assemblyai":
+                    widgets.extend(self.render_assemblyai_key_input())
 
         return widgets
     
@@ -1164,6 +1189,14 @@ class SettingsScreen(Screen):
         
         elif button_id == "live-transcription-toggle":
             self.config["live_transcription"] = not bool(self.config.get("live_transcription", False))
+            await self.refresh_content()
+
+        elif button_id and button_id.startswith("live-engine-"):
+            self.config["live_engine"] = event.button.live_engine
+            await self.refresh_content()
+
+        elif button_id and button_id.startswith("live-model-"):
+            self.config["live_local_model"] = event.button.live_model
             await self.refresh_content()
 
         # Transcription backend

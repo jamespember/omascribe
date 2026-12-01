@@ -12,7 +12,7 @@ import pytest
 from omascribe import live_transcriber as lt
 from omascribe.config import AppConfig, validate_config
 from omascribe.live_transcriber import (
-    AssemblyAIStream, LiveLeg, LiveLine, LiveTranscriber, StreamError, render_markdown,
+    AssemblyAIStream, LiveLeg, LiveLine, LiveTranscriber, StreamError, assemblyai_backend, render_markdown,
 )
 
 
@@ -132,7 +132,8 @@ def test_handshake_401_is_fatal():
 
 def test_turns_are_upserted_and_only_finals_reach_the_sidecar(tmp_path):
     sidecar = tmp_path / "meeting.live.md"
-    live = LiveTranscriber("k", [LiveLeg("You", None), LiveLeg("Them", "sink.monitor")], sidecar=sidecar)
+    live = LiveTranscriber([LiveLeg("You", None), LiveLeg("Them", "sink.monitor")], assemblyai_backend("k"),
+                           sidecar=sidecar)
     you = live.make_stream(0, 1, offset=0.0)
     them = live.make_stream(1, 1, offset=0.0)
 
@@ -150,7 +151,7 @@ def test_turns_are_upserted_and_only_finals_reach_the_sidecar(tmp_path):
 
 
 def test_empty_turns_are_hidden():
-    live = LiveTranscriber("k", [LiveLeg(None, None)])
+    live = LiveTranscriber([LiveLeg(None, None)], assemblyai_backend("k"))
     stream = live.make_stream(0, 1, offset=0.0)
     stream.handle_message(json.loads(turn(0, "")))
     stream.handle_message(json.loads(turn(1, "hi", start_ms=0)))
@@ -164,7 +165,7 @@ def test_render_markdown_without_speakers():
 
 def test_discard_removes_sidecar_and_ignores_late_turns(tmp_path):
     sidecar = tmp_path / "m.live.md"
-    live = LiveTranscriber("k", [LiveLeg(None, None)], sidecar=sidecar)
+    live = LiveTranscriber([LiveLeg(None, None)], assemblyai_backend("k"), sidecar=sidecar)
     stream = live.make_stream(0, 1, offset=0.0)
     stream.handle_message(json.loads(turn(0, "kept?", end=True, start_ms=0)))
     assert sidecar.exists()
@@ -178,8 +179,8 @@ def test_discard_removes_sidecar_and_ignores_late_turns(tmp_path):
 def test_leg_streams_audio_in_100ms_frames_and_flushes_on_stop(tmp_path):
     ws = FakeWS(on_terminate=[turn(0, "Last words.", end=True, start_ms=0)])
     sidecar = tmp_path / "m.live.md"
-    live = LiveTranscriber("k", [LiveLeg(None, None)], sidecar=sidecar,
-                           connect=lambda url, headers: ws, capture_cmd=silence(1.0))
+    live = LiveTranscriber([LiveLeg(None, None)], assemblyai_backend("k", connect=lambda url, headers: ws),
+                           sidecar=sidecar, capture_cmd=silence(1.0))
     live.start()
     assert wait_for(lambda: len(ws.binary) == 10)
     live.stop(wait=5)
@@ -201,8 +202,8 @@ def test_reconnect_offsets_timestamps_by_audio_already_read(monkeypatch):
         return ws
 
     statuses = []
-    live = LiveTranscriber("k", [LiveLeg(None, None)], connect=connect, capture_cmd=silence(1.0),
-                           on_status=lambda m, s: statuses.append((m, s)))
+    live = LiveTranscriber([LiveLeg(None, None)], assemblyai_backend("k", connect=connect),
+                           capture_cmd=silence(1.0), on_status=lambda m, s: statuses.append((m, s)))
     live.start()
     assert wait_for(lambda: len(ws.binary) == 9)  # 10 chunks read, the first while disconnected
     live.stop(wait=5)
@@ -227,8 +228,8 @@ def test_fatal_error_stops_retrying_and_reports_once(monkeypatch):
         raise Rejected("401")
 
     statuses = []
-    live = LiveTranscriber("k", [LiveLeg(None, None)], connect=connect, capture_cmd=silence(1.0),
-                           on_status=lambda m, s: statuses.append(s))
+    live = LiveTranscriber([LiveLeg(None, None)], assemblyai_backend("k", connect=connect),
+                           capture_cmd=silence(1.0), on_status=lambda m, s: statuses.append(s))
     live.start()
     live._workers[0].thread.join(5)  # the leg gives up on its own
     assert not live._workers[0].thread.is_alive()
@@ -237,11 +238,13 @@ def test_fatal_error_stops_retrying_and_reports_once(monkeypatch):
     assert statuses == ["error"]
 
 
-def test_missing_key_reports_without_starting():
+def test_missing_key_is_fatal_without_connecting():
     statuses = []
-    live = LiveTranscriber("", [LiveLeg(None, None)], on_status=lambda m, s: statuses.append(m),
-                           capture_cmd=lambda d: pytest.fail("capture must not start"))
+    live = LiveTranscriber([LiveLeg(None, None)],
+                           assemblyai_backend("", connect=lambda *a: pytest.fail("must not connect")),
+                           on_status=lambda m, s: statuses.append(m), capture_cmd=silence(1.0))
     live.start()
+    live._workers[0].thread.join(5)
     live.stop()
     assert statuses == ["Live transcript needs an AssemblyAI API key"]
 
@@ -250,7 +253,157 @@ def test_missing_key_reports_without_starting():
 
 def test_live_transcription_defaults_off_and_must_be_bool():
     assert AppConfig().live_transcription is False
+    assert AppConfig().live_engine == "local" and AppConfig().live_local_model == "small"
+    assert not validate_config(AppConfig(ai_provider="none", live_engine="whisper"))[0]
+    assert not validate_config(AppConfig(ai_provider="none", live_local_model="huge"))[0]
     ok, _ = validate_config(AppConfig(ai_provider="none", live_transcription=True))
     assert ok
     ok, error = validate_config(AppConfig(ai_provider="none", live_transcription="yes"))
     assert not ok and "live_transcription" in error
+
+
+# --- local engine ---------------------------------------------------------------
+
+class FakeResult:
+    def __init__(self, text, start_time):
+        self.text = text
+        # Like sherpa: the segment starts 0.05 s before its first token.
+        self.start_time = start_time - 0.05
+        self.timestamps = [0.05] if text else []
+
+
+class FakeRecognizer:
+    """Hears one word per non-silent chunk; a silent chunk ends the turn."""
+
+    def __init__(self):
+        self.streams = []
+
+    def create_stream(self):
+        stream = type("S", (), {"words": [], "pending": [], "endpoint": False, "start": 0.0, "fed": 0.0,
+                                "finished": False})()
+        stream.accept_waveform = lambda rate, samples, s=stream: self._accept(s, rate, samples)
+        stream.input_finished = lambda s=stream: setattr(s, "finished", True)
+        self.streams.append(stream)
+        return stream
+
+    def _accept(self, s, rate, samples):
+        assert rate == 16000 and all(-1.0 <= x < 1.0 for x in samples)
+        s.pending.append(any(samples))
+        s.fed += len(samples) / rate
+
+    def is_ready(self, s):
+        return bool(s.pending)
+
+    def decode_stream(self, s):
+        if s.pending.pop(0):
+            if not s.words:
+                s.start = s.fed - 0.1
+            s.words.append(f"w{len(s.words)}")
+        elif s.words:
+            s.endpoint = True
+
+    def get_result_all(self, s):
+        return FakeResult(" ".join(s.words), s.start)
+
+    def is_endpoint(self, s):
+        return s.endpoint
+
+    def reset(self, s):
+        s.words, s.endpoint = [], False
+
+
+def test_local_stream_reports_growing_turn_then_final():
+    rec, seen = FakeRecognizer(), []
+    stream = lt.LocalStream(lambda: (rec, threading.Lock()), lambda *a: seen.append(a))
+    stream.open()
+    loud = b"\x00\x40" * 1600  # 100 ms at half scale
+    quiet = b"\x00\x00" * 1600
+    for chunk in (quiet, loud, loud, quiet, quiet, loud):
+        stream.send_audio(chunk)
+    stream.finish()
+    assert seen == [
+        (0, "W0", pytest.approx(0.1), False),
+        (0, "W0 w1", pytest.approx(0.1), False),
+        (0, "W0 w1", pytest.approx(0.1), True),   # silence ends the turn
+        (1, "W0", pytest.approx(0.5), False),
+        (1, "W0", pytest.approx(0.5), True),      # finish flushes the open turn
+    ]
+    assert stream.closed
+
+
+def test_local_backend_reports_download_then_runs(tmp_path, monkeypatch):
+    """While the model downloads the leg keeps retrying with the download notice."""
+    monkeypatch.setattr(lt._LegWorker, "RETRY_DELAYS", (0,))
+    rec = FakeRecognizer()
+    calls = []
+
+    def load():
+        calls.append(1)
+        if len(calls) < 3:
+            raise StreamError("not yet", notice="Downloading the live transcript model (~100 MB, first use only)…")
+        return rec, threading.Lock()
+
+    statuses = []
+    live = LiveTranscriber([LiveLeg(None, None)], lambda on_turn: lt.LocalStream(load, on_turn),
+                           capture_cmd=silence(1.0), on_status=lambda m, s: statuses.append((m, s)))
+    live.start()
+    assert wait_for(lambda: rec.streams and rec.streams[0].finished)
+    live.stop(wait=5)
+    assert statuses[0] == ("Downloading the live transcript model (~100 MB, first use only)…", "warning")
+    assert ("Live transcript is running", "information") in statuses
+
+
+def make_archive(tmp_path, name, extra=()):
+    """A model tarball like the release's, plus test_wavs and anything in ``extra``."""
+    import tarfile
+    src = tmp_path / "src"
+    (src / name / "test_wavs").mkdir(parents=True)
+    for f in lt.MODEL_FILES:
+        (src / name / f).write_text(f"contents of {f}")
+    (src / name / "test_wavs" / "0.wav").write_text("wav")
+    archive = tmp_path / f"{name}.tar.bz2"
+    with tarfile.open(archive, "w:bz2") as tar:
+        tar.add(src / name, arcname=name)
+        for arcname, path in extra:
+            tar.add(path, arcname=arcname)
+    return archive
+
+
+def test_download_model_extracts_only_model_files(tmp_path):
+    model = lt.LOCAL_MODELS["small"]
+    evil = tmp_path / "evil.onnx"
+    evil.write_text("nope")
+    archive = make_archive(tmp_path, model.name, extra=[(f"../encoder.int8.onnx", evil),
+                                                        (f"other/{model.name}/tokens.txt", evil)])
+    root = tmp_path / "models"
+    path = lt.download_model(model, root, url=archive.as_uri())
+    assert sorted(p.name for p in path.iterdir()) == sorted(lt.MODEL_FILES)
+    assert (path / "encoder.int8.onnx").read_text() == "contents of encoder.int8.onnx"
+    assert (path / "tokens.txt").read_text() == "contents of tokens.txt"
+    assert sorted(p.name for p in root.iterdir()) == [model.name]  # no .part leftovers
+    assert lt.model_installed(model, root)
+
+
+def test_download_model_rejects_incomplete_archive(tmp_path):
+    import tarfile
+    model = lt.LOCAL_MODELS["small"]
+    (tmp_path / "src" / model.name).mkdir(parents=True)
+    (tmp_path / "src" / model.name / "tokens.txt").write_text("t")
+    archive = tmp_path / "bad.tar.bz2"
+    with tarfile.open(archive, "w:bz2") as tar:
+        tar.add(tmp_path / "src" / model.name, arcname=model.name)
+    root = tmp_path / "models"
+    with pytest.raises(RuntimeError, match="missing"):
+        lt.download_model(model, root, url=archive.as_uri())
+    assert not lt.model_installed(model, root)
+    assert list(root.iterdir()) == []
+
+
+def test_load_recognizer_starts_download_and_asks_to_retry(tmp_path, monkeypatch):
+    started = threading.Event()
+    monkeypatch.setattr(lt, "download_model", lambda model, root: started.set())
+    with pytest.raises(StreamError) as info:
+        lt.load_recognizer(lt.LOCAL_MODELS["large"], tmp_path)
+    assert not info.value.fatal
+    assert "440 MB" in info.value.notice
+    assert started.wait(2)

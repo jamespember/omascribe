@@ -26,7 +26,9 @@ from omascribe.config import load_config, save_config, AppConfig, validate_confi
 from omascribe.settings import SettingsScreen
 from omascribe.logger import setup_logging, get_logger
 from omascribe.level_meter import MicLevelMeter
-from omascribe.live_transcriber import LiveLeg, LiveTranscriber
+from omascribe.live_transcriber import (
+    LOCAL_MODELS, LiveLeg, LiveTranscriber, assemblyai_backend, ensure_model_async, local_backend,
+)
 from omascribe.audio_test_screen import AudioTestScreen
 from omascribe.desktop import clear_status, notify_desktop, write_status
 from omascribe import jobs
@@ -1664,13 +1666,26 @@ class OmascribeApp(App):
 
         current = self.recorder.current_file
         sidecar = Path(current).with_suffix(".live.md") if current else None
-        api_key = self.config.assemblyai_api_key or os.getenv("ASSEMBLYAI_API_KEY") or ""
+        if self.config.live_engine == "assemblyai":
+            backend = assemblyai_backend(self.config.assemblyai_api_key or os.getenv("ASSEMBLYAI_API_KEY") or "")
+        else:
+            backend = local_backend(self.config.live_local_model)
         self._live = LiveTranscriber(
-            api_key, legs, on_update=self._mark_live_dirty, on_status=self._live_status, sidecar=sidecar,
+            legs, backend, on_update=self._mark_live_dirty, on_status=self._live_status, sidecar=sidecar,
         )
-        logger.info(f"live: starting with legs={[(l.speaker, l.device) for l in legs]}, sidecar={sidecar}")
+        logger.info(
+            f"live: starting engine={self.config.live_engine} model={self.config.live_local_model} "
+            f"legs={[(l.speaker, l.device) for l in legs]}, sidecar={sidecar}"
+        )
         self._live.start()
         self._live_interval = self.set_interval(0.5, self._render_live_transcript)
+
+    def _prefetch_live_model(self) -> None:
+        """Download the local live model before the first recording needs it."""
+        if self.config.live_transcription and self.config.live_engine == "local":
+            model = LOCAL_MODELS.get(self.config.live_local_model)
+            if model is not None and not ensure_model_async(model):
+                logger.info(f"live: downloading {model.name} in the background")
 
     def _stop_live_transcript(self, discard: bool = False) -> None:
         if self._live_interval is not None:
@@ -2713,6 +2728,7 @@ class OmascribeApp(App):
         )
         self.notes_dir = Path(self.config.notes_dir).expanduser()
         self.notes_dir.mkdir(parents=True, exist_ok=True)
+        self._prefetch_live_model()
 
     def handle_settings_closed(self, new_config: Optional[AppConfig]) -> None:
         """Handle settings screen closing."""

@@ -10,26 +10,34 @@ Design notes
 - Each leg is transcribed separately. In combined mode the mic leg is "You"
   and the system leg is "Them": speaker attribution for free, without
   real-time diarisation.
-- The backend is AssemblyAI's streaming API (v3 websocket). A ``Turn``
-  message carries the whole current text of one turn; later messages for the
-  same ``turn_order`` supersede earlier ones, so turns are upserted, never
-  appended. A turn is final once ``end_of_turn`` is set.
-- If the connection drops (network blip, the 3-hour session limit) the leg
-  keeps draining its capture and reconnects with backoff. Timestamps from a
-  new connection are offset by how much audio the leg had read, so the
-  transcript stays on the recording's clock. Auth/account errors stop the
-  retries.
+- Two engines, behind the same small stream interface (``open`` /
+  ``send_audio`` / ``finish``, reporting ``on_turn``):
+  - ``local``: sherpa-onnx with an NVIDIA streaming model, on the CPU. Free,
+    offline, private. The model downloads once into the data dir.
+  - ``assemblyai``: AssemblyAI's streaming API (v3 websocket).
+  Either way a turn's text is re-reported as it grows; later reports for the
+  same turn supersede earlier ones, so turns are upserted, never appended. A
+  turn is final at its end-of-turn.
+- If a stream fails (network blip, the 3-hour session limit, a model still
+  downloading) the leg keeps draining its capture and reopens with backoff.
+  Timestamps from a reopened stream are offset by how much audio the leg had
+  read, so the transcript stays on the recording's clock. Errors retrying
+  can't fix (bad key, missing package) stop the retries.
 - Final turns are mirrored to a sidecar Markdown file next to the recording,
   so a crash mid-meeting still leaves the text behind.
 """
 
 from __future__ import annotations
 
+import array
 import json
+import os
 import shutil
 import subprocess
+import tarfile
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -64,11 +72,19 @@ class LiveLeg:
 
 
 class StreamError(RuntimeError):
-    """The streaming connection failed. ``fatal`` means retrying won't help."""
+    """A stream could not run. ``fatal`` means retrying won't help.
 
-    def __init__(self, message: str, fatal: bool = False):
+    ``notice`` is what to tell the user while retrying, when the default
+    "disconnected" message would be misleading (e.g. a model downloading).
+    """
+
+    def __init__(self, message: str, fatal: bool = False, notice: Optional[str] = None):
         super().__init__(message)
         self.fatal = fatal
+        self.notice = notice
+
+
+OnTurn = Callable[[int, str, Optional[float], bool], None]
 
 
 def capture_cmd(device: Optional[str]) -> Optional[list[str]]:
@@ -104,11 +120,13 @@ class AssemblyAIStream:
     """
 
     URL = "wss://streaming.assemblyai.com/v3/ws"
+    retry_notice = "Live transcript disconnected; retrying"
+    recovered_notice = "Live transcript reconnected"
     SPEECH_MODEL = "universal-3-6-pro"
     # Retrying these will not help: the key or account needs fixing.
     FATAL_1008 = ("invalid api key", "missing authorization", "insufficient funds", "disabled", "no metronome")
 
-    def __init__(self, api_key: str, on_turn: Callable[[int, str, Optional[float], bool], None],
+    def __init__(self, api_key: str, on_turn: OnTurn,
                  connect: Callable = _default_connect):
         self.api_key = api_key
         self.on_turn = on_turn
@@ -121,6 +139,8 @@ class AssemblyAIStream:
         self.closed = False
 
     def open(self) -> None:
+        if not self.api_key:
+            raise StreamError("Live transcript needs an AssemblyAI API key", fatal=True)
         params = urlencode({"sample_rate": RATE, "encoding": "pcm_s16le", "speech_model": self.SPEECH_MODEL})
         try:
             # The key goes in verbatim: AssemblyAI rejects a "Bearer " prefix.
@@ -204,8 +224,223 @@ class AssemblyAIStream:
             logger.warning(str(self.error))
 
 
+# --- local engine (sherpa-onnx) ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class LocalModel:
+    """A sherpa-onnx streaming transducer from the project's asr-models release."""
+    key: str
+    name: str  # release asset / directory name
+    label: str
+    size_mb: int  # download size
+    threads: int
+
+
+# Measured on the bundled test WAVs, streaming 100 ms chunks: both were
+# near word-perfect; small decodes at ~0.08x real time on one thread, large
+# at ~0.25x on two and punctuates some of the time. Each leg pays that, so
+# combined mode costs twice.
+LOCAL_MODELS = {
+    "small": LocalModel("small", "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-480ms-int8",
+                        "FastConformer (light on CPU, no punctuation)", 100, 1),
+    "large": LocalModel("large", "sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25",
+                        "Nemotron 0.6B (larger, some punctuation, ~3x the CPU)", 440, 2),
+}
+MODEL_FILES = ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx")
+MODEL_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{name}.tar.bz2"
+
+
+def models_dir() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "omascribe" / "models"
+
+
+def model_installed(model: LocalModel, root: Optional[Path] = None) -> bool:
+    path = (root or models_dir()) / model.name
+    return all((path / f).is_file() for f in MODEL_FILES)
+
+
+def download_model(model: LocalModel, root: Optional[Path] = None, url: Optional[str] = None) -> Path:
+    """Download and unpack a model (blocking). Only MODEL_FILES are extracted.
+
+    Files are written to paths we build from their basenames, so a hostile
+    archive can't place anything outside the model directory.
+    """
+    root = root or models_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    final = root / model.name
+    url = url or MODEL_URL.format(name=model.name)
+    archive = root / f"{model.name}.tar.bz2.part"
+    staging = root / f"{model.name}.part"
+    logger.info(f"live: downloading {url}")
+    with urllib.request.urlopen(url, timeout=60) as response, archive.open("wb") as out:  # noqa: S310
+        shutil.copyfileobj(response, out, length=1 << 20)
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir()
+    try:
+        with tarfile.open(archive, "r:bz2") as tar:
+            wanted = {f"{model.name}/{f}": f for f in MODEL_FILES}
+            for member in tar:
+                name = member.name[2:] if member.name.startswith("./") else member.name
+                if member.isfile() and name in wanted:
+                    source = tar.extractfile(member)
+                    with (staging / wanted[name]).open("wb") as out:
+                        shutil.copyfileobj(source, out, length=1 << 20)
+        missing = [f for f in MODEL_FILES if not (staging / f).is_file()]
+        if missing:
+            raise RuntimeError(f"model archive is missing {missing}")
+        shutil.rmtree(final, ignore_errors=True)
+        staging.rename(final)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        archive.unlink(missing_ok=True)
+    logger.info(f"live: model ready at {final}")
+    return final
+
+
+_models_lock = threading.Lock()
+_downloads: dict[tuple[str, Path], threading.Thread] = {}
+_recognizers: dict[tuple[str, Path], tuple[object, threading.Lock]] = {}
+
+
+def ensure_model_async(model: LocalModel, root: Optional[Path] = None) -> bool:
+    """True if the model is ready; otherwise start downloading it in the background."""
+    root = root or models_dir()
+    if model_installed(model, root):
+        return True
+    key = (model.key, root)
+    with _models_lock:
+        thread = _downloads.get(key)
+        if thread is None or not thread.is_alive():
+            def run():
+                try:
+                    download_model(model, root)
+                except Exception as exc:  # noqa: BLE001 - retried on the next open
+                    logger.warning(f"live: model download failed: {exc}")
+            thread = threading.Thread(target=run, name=f"live-model-{model.key}", daemon=True)
+            _downloads[key] = thread
+            thread.start()
+    return False
+
+
+def load_recognizer(model: LocalModel, root: Optional[Path] = None):
+    """The shared recognizer for a model and the lock that serialises decoding."""
+    root = root or models_dir()
+    key = (model.key, root)
+    with _models_lock:
+        if key in _recognizers:
+            return _recognizers[key]
+    if not ensure_model_async(model, root):
+        raise StreamError(f"model {model.name} not downloaded yet",
+                          notice=f"Downloading the live transcript model (~{model.size_mb} MB, first use only)…")
+    try:
+        import sherpa_onnx  # noqa: WPS433
+    except ImportError:
+        raise StreamError("Local live transcript needs sherpa-onnx. Run: pip install -e '.[live]'", fatal=True)
+    path = root / model.name
+    try:
+        recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+            tokens=str(path / "tokens.txt"), encoder=str(path / "encoder.int8.onnx"),
+            decoder=str(path / "decoder.int8.onnx"), joiner=str(path / "joiner.int8.onnx"),
+            num_threads=model.threads, sample_rate=RATE, enable_endpoint_detection=True,
+            # A turn ends after 1.2 s of silence. Shorter (0.8 s) split
+            # sentences at breaths and lost words at the seams.
+            rule1_min_trailing_silence=2.4, rule2_min_trailing_silence=1.2, rule3_min_utterance_length=30,
+        )
+    except Exception as exc:  # noqa: BLE001 - a corrupt download; let it be fetched again
+        logger.error(f"live: could not load {path}: {exc}")
+        shutil.rmtree(path, ignore_errors=True)
+        raise StreamError(f"could not load the live transcript model: {exc}",
+                          notice="Live transcript model was damaged; downloading it again")
+    with _models_lock:
+        return _recognizers.setdefault(key, (recognizer, threading.Lock()))
+
+
+class LocalStream:
+    """One leg's decoding state on a shared sherpa-onnx recognizer."""
+
+    retry_notice = "Live transcript stopped; restarting"
+    recovered_notice = "Live transcript is running"
+
+    def __init__(self, load: Callable[[], tuple], on_turn: OnTurn):
+        self._load = load
+        self.on_turn = on_turn
+        self.closed = False
+        self.error: Optional[StreamError] = None
+        self._recognizer = None
+        self._lock: Optional[threading.Lock] = None
+        self._stream = None
+        self._turn = 0
+        self._last = ""
+
+    def open(self) -> None:
+        self._recognizer, self._lock = self._load()
+        with self._lock:
+            self._stream = self._recognizer.create_stream()
+
+    def send_audio(self, chunk: bytes) -> None:
+        if self.closed or self._stream is None:
+            raise StreamError("stream is closed")
+        samples = [s / 32768 for s in array.array("h", chunk)]
+        r = self._recognizer
+        with self._lock:
+            self._stream.accept_waveform(RATE, samples)
+            while r.is_ready(self._stream):
+                r.decode_stream(self._stream)
+            result = r.get_result_all(self._stream)
+            endpoint = r.is_endpoint(self._stream)
+            if endpoint:
+                r.reset(self._stream)
+        self._emit(result, endpoint)
+
+    def finish(self, timeout: float = 5.0) -> None:
+        if self.closed or self._stream is None:
+            self.closed = True
+            return
+        r = self._recognizer
+        with self._lock:
+            self._stream.input_finished()
+            while r.is_ready(self._stream):
+                r.decode_stream(self._stream)
+            result = r.get_result_all(self._stream)
+        self._emit(result, True)
+        self.close()
+
+    def close(self) -> None:
+        self.closed = True
+
+    def _emit(self, result, final: bool) -> None:
+        text = (result.text or "").strip()
+        # The small model writes lowercase; a capital makes turns scannable.
+        text = text[:1].upper() + text[1:]
+        if text != self._last or (final and text):
+            # start_time is where the segment began, silence included; the
+            # first token's offset moves it to where speech began.
+            start = getattr(result, "start_time", None)
+            tokens = getattr(result, "timestamps", None) or []
+            if start is not None and tokens:
+                start += tokens[0]
+            self.on_turn(self._turn, text, start, final)
+        self._last = "" if final else text
+        if final:
+            self._turn += 1
+
+
+Backend = Callable[[OnTurn], object]
+
+
+def local_backend(model_key: str, root: Optional[Path] = None) -> Backend:
+    model = LOCAL_MODELS.get(model_key, LOCAL_MODELS["small"])
+    return lambda on_turn: LocalStream(lambda: load_recognizer(model, root), on_turn)
+
+
+def assemblyai_backend(api_key: str, connect: Callable = _default_connect) -> Backend:
+    return lambda on_turn: AssemblyAIStream(api_key, on_turn, connect=connect)
+
+
 class _LegWorker:
-    """Captures one leg and keeps a stream fed, reconnecting when it drops."""
+    """Captures one leg and keeps a stream fed, reopening it when it fails."""
 
     RETRY_DELAYS = (2, 5, 10, 30)
 
@@ -227,7 +462,7 @@ class _LegWorker:
             self.owner.report(f"Live transcript capture failed: {exc}")
             return
 
-        stream: Optional[AssemblyAIStream] = None
+        stream = None
         connection = 0
         failures = 0
         next_attempt = 0.0
@@ -241,7 +476,7 @@ class _LegWorker:
                     if stream.error is not None and stream.error.fatal:
                         self.owner.report(str(stream.error))
                         return
-                    self.owner.report("Live transcript disconnected; retrying", severity="warning")
+                    self.owner.report(stream.retry_notice, severity="warning")
                     stream = None
                     next_attempt = time.monotonic() + self._delay(failures)
                     failures += 1
@@ -252,14 +487,14 @@ class _LegWorker:
                     try:
                         stream.open()
                         if failures:
-                            self.owner.report("Live transcript reconnected", severity="information")
+                            self.owner.report(stream.recovered_notice, severity="information")
                         failures = 0
                     except StreamError as exc:
                         logger.warning(f"live[{self.leg.speaker or self.index}]: {exc}")
                         if exc.fatal:
                             self.owner.report(str(exc))
                             return
-                        self.owner.report("Live transcript disconnected; retrying", severity="warning")
+                        self.owner.report(exc.notice or stream.retry_notice, severity="warning")
                         stream = None
                         next_attempt = time.monotonic() + self._delay(failures)
                         failures += 1
@@ -321,21 +556,19 @@ class LiveTranscriber:
 
     def __init__(
         self,
-        api_key: str,
         legs: list[LiveLeg],
+        backend: Backend,
         on_update: Callable[[], None] = lambda: None,
         on_status: Callable[[str, str], None] = lambda message, severity: None,
         sidecar: Optional[Path] = None,
-        connect: Callable = _default_connect,
         capture_cmd: Callable[[Optional[str]], Optional[list[str]]] = capture_cmd,
     ):
-        self.api_key = api_key
+        self.backend = backend
         self.legs = legs
         self.on_update = on_update
         self.on_status = on_status
         self.sidecar = sidecar
         self.capture_cmd = capture_cmd
-        self._connect = connect
         self.stopping = threading.Event()
         self._lock = threading.Lock()
         # (leg index, connection, turn_order) -> LiveLine
@@ -345,9 +578,6 @@ class LiveTranscriber:
         self._reported: set[str] = set()
 
     def start(self) -> None:
-        if not self.api_key:
-            self.report("Live transcript needs an AssemblyAI API key")
-            return
         for i, leg in enumerate(self.legs):
             worker = _LegWorker(self, i, leg)
             self._workers.append(worker)
@@ -374,10 +604,10 @@ class LiveTranscriber:
             except OSError as exc:
                 logger.warning(f"live: could not delete {self.sidecar}: {exc}")
 
-    def make_stream(self, leg_index: int, connection: int, offset: float) -> AssemblyAIStream:
+    def make_stream(self, leg_index: int, connection: int, offset: float):
         def on_turn(turn_order: int, text: str, start: Optional[float], final: bool) -> None:
             self._upsert(leg_index, connection, turn_order, text, None if start is None else start + offset, final)
-        return AssemblyAIStream(self.api_key, on_turn, connect=self._connect)
+        return self.backend(on_turn)
 
     def report(self, message: str, severity: str = "error") -> None:
         logger.info(f"live: {message}")

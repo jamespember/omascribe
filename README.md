@@ -110,6 +110,7 @@ Whisper is an install extra, so a cloud-only install needs no torch:
 
 ```bash
 pip install -e ".[assemblyai]"     # cloud transcription only
+pip install -e ".[live]"           # free local live transcript
 pip install -e ".[all]"            # everything, including Whisper (what setup.sh installs)
 ```
 
@@ -117,14 +118,24 @@ pip install -e ".[all]"            # everything, including Whisper (what setup.s
 
 ```yaml
 live_transcription: true      # default false
+live_engine: local            # local (default) | assemblyai
+live_local_model: small       # small (~100 MB) | large (~440 MB)
 ```
 
 Shows the transcript as the meeting happens, in a panel under your notes
-(Settings → AI → Live transcript). It streams audio to AssemblyAI's real-time
-API with the same AssemblyAI key, whichever transcriber you use, and is billed
-separately. In combined mode the mic and system legs are transcribed apart, so
-lines are labelled **You** and **Them**. If the connection drops it reconnects
-by itself, and the recording is never affected.
+(Settings → AI → Live transcript). In combined mode the mic and system legs
+are transcribed apart, so lines are labelled **You** and **Them**. The
+recording is never affected if live transcription has a problem.
+
+- **local** (free): runs NVIDIA streaming speech models on your CPU with
+  [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). No key, no torch, and
+  audio never leaves the machine. The model downloads once (in the background,
+  when you save the setting) to `~/.local/share/omascribe/models`. `small`
+  uses about a tenth of a CPU core per leg; `large` about a third, and adds
+  some punctuation. Needs the `live` extra (`setup.sh` installs it).
+- **assemblyai**: streams audio to AssemblyAI's real-time API with the same
+  AssemblyAI key, billed separately from the transcript made after you stop.
+  Reconnects by itself if the connection drops.
 
 It is a preview: the notes are still built from the full transcript made after
 you stop. Finished lines are also saved next to the recording as
@@ -180,7 +191,9 @@ editor: nvim
 notes_dir: notes
 transcripts_dir: transcripts
 transcriber: whisper          # whisper | assemblyai
-live_transcription: false     # live transcript while recording (AssemblyAI streaming)
+live_transcription: false     # live transcript while recording
+live_engine: local            # local | assemblyai
+live_local_model: small       # small | large
 ```
 
 ## Development

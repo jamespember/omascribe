@@ -41,10 +41,14 @@ class AppConfig:
     # privacy-first CPU pipeline and dodges broken-CUDA-wheel crashes like
     # "no kernel image is available for execution on the device".
     whisper_device: str = "cpu"
-    # Show a live transcript while recording (AssemblyAI streaming). Off by
-    # default: it is billed separately from the transcript made after
-    # stopping, which stays the one notes are built from.
+    # Show a live transcript while recording. Off by default: it costs CPU
+    # (local) or money (AssemblyAI), and the transcript made after stopping
+    # stays the one notes are built from.
     live_transcription: bool = False
+    # "local" (sherpa-onnx on the CPU: free, offline) or "assemblyai" (cloud).
+    live_engine: str = "local"
+    # Local model: "small" (~100 MB, light) or "large" (~440 MB, punctuated).
+    live_local_model: str = "small"
     notes_dir: str = "notes"
     recordings_dir: str = "recordings"
     transcripts_dir: str = "transcripts"
@@ -193,7 +197,7 @@ def validate_config(config: AppConfig) -> tuple[bool, Optional[str]]:
     string_fields = (
         "ai_provider", "ai_model", "ollama_model", "transcriber", "whisper_model", "whisper_device",
         "notes_dir", "recordings_dir", "transcripts_dir", "editor", "terminal_file_browser",
-        "recording_mode", "mic_device", "system_device",
+        "recording_mode", "mic_device", "system_device", "live_engine", "live_local_model",
     )
     for field in string_fields:
         if not isinstance(getattr(config, field), str):
@@ -202,6 +206,10 @@ def validate_config(config: AppConfig) -> tuple[bool, Optional[str]]:
         return False, "Invalid recording_retention_days: expected an integer"
     if not isinstance(config.live_transcription, bool):
         return False, "Invalid live_transcription: expected true or false"
+    if config.live_engine not in ("local", "assemblyai"):
+        return False, f"Invalid live_engine: {config.live_engine}. Must be one of ['local', 'assemblyai']"
+    if config.live_local_model not in ("small", "large"):
+        return False, f"Invalid live_local_model: {config.live_local_model}. Must be one of ['small', 'large']"
 
     # Validate AI provider
     valid_providers = ["openai", "anthropic", "openrouter", "assemblyai", "deepinfra", "copilot", "claude-code", "local", "none"]
