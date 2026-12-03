@@ -1,43 +1,101 @@
 # Omascribe
 
-A keyboard-driven TUI for recording, transcribing, and summarising meetings on Linux.
+Meeting notes for Linux. Omascribe records your meeting, transcribes it, and writes up the notes, starting from whatever you typed while it was going on. Everything is saved as plain Markdown files, so it works well with Obsidian.
 
-Built specifically for [Omarchy Quattro](https://omarchy.org/) — integrates natively with the Quickshell bar, desktop notifications, and `SUPER+M` keybinding.
+There's a **desktop window** and a **terminal app**. They share the same settings, notes and recordings, so use whichever you like. Omascribe works on its own, and has extra integration for [Omarchy](https://omarchy.org/).
 
-![TUI screenshot](docs/screenshot.png)
+![The list of meetings](screenshots/home.png)
 
-## Features
+| While recording | Afterwards |
+|---|---|
+| ![Writing notes next to a live transcript](screenshots/recording.png) | ![The finished note, with its transcript](screenshots/meeting.png) |
 
-- **Record** — mic + system audio (PipeWire/PulseAudio)
-- **Transcribe** — local Whisper (CPU, privacy-first), or AssemblyAI in the cloud with speaker labels
-- **Summarise** — cloud LLM (OpenAI, Anthropic, OpenRouter, Copilot) or local Ollama
-- **Write notes** — add your own context during recording for better AI summaries
-- **Keyboard-driven** — Lazygit-inspired layout, no mouse required
-- **Omarchy-native** — bar status, notifications, app menu, and `SUPER+M` out of the box
+## What it does
 
-## Quick Start
+- **Records any call.** It captures your microphone and your computer's sound, so it works with Zoom, Meet, Teams or anything else. No bot joins the meeting.
+- **Transcribes on your computer** with Whisper, or in the cloud with AssemblyAI if you want speaker labels.
+- **Writes the notes** with the AI you choose: Claude Code, Anthropic, OpenAI, OpenRouter, AssemblyAI, DeepInfra, GitHub Copilot, or Ollama on your own machine. You can also turn summaries off.
+- **Shows a live transcript** while you record, free and offline.
+- **Stops by itself** after a long silence, if you want it to.
+
+## What leaves your computer
+
+| | Stays on your computer | Sent to a service |
+|---|---|---|
+| Recordings | Always, unless you choose AssemblyAI | AssemblyAI gets the audio |
+| Transcript | Made locally with Whisper (default) | |
+| Live transcript | Made locally (default engine) | AssemblyAI gets the audio |
+| Summary | With Ollama, or with summaries off (default) | Every other AI gets the transcript and your notes |
+
+Recording people without telling them is illegal in some places. Ask first.
+
+## Install
+
+You need Linux with PipeWire or PulseAudio, and Python 3.10 or newer. Omascribe is developed and tested on Omarchy (Arch Linux). Other distributions should work, but are tested less.
+
+**1. Install the system packages.**
 
 ```bash
-git clone https://github.com/jamespember/omascribe.git
+# Arch / Omarchy
+sudo pacman -S --needed git python ffmpeg libpulse webkit2gtk-4.1 base-devel
+
+# Ubuntu / Debian (terminal app; see below for the desktop window)
+sudo apt install git python3-venv ffmpeg pulseaudio-utils
+
+# Fedora (terminal app; see below for the desktop window)
+sudo dnf install git python3 ffmpeg-free pulseaudio-utils pipewire-utils
+```
+
+On Ubuntu, Debian and Fedora, the desktop window also needs GTK 3, WebKitGTK 4.1 (2.40 or newer) with its GObject introspection data, and what [PyGObject](https://pygobject.gnome.org/getting_started.html) needs to build: a C compiler and the Python, cairo and GObject introspection development packages.
+
+**2. Download and set up Omascribe.**
+
+```bash
+git clone https://github.com/mistryb/omascribe.git
 cd omascribe
 ./setup.sh
 ```
 
-On Omarchy Quattro this adds:
+Setup creates a Python environment inside the folder, so keep the folder where it is afterwards. The download is several gigabytes, mostly PyTorch for Whisper. It then asks which AI should write your summaries. To use **Claude Code**, choose "Skip AI setup" and pick it in the app's settings.
 
-- `SUPER + M` — launch or focus the desktop window (the terminal app where the window can't run)
-- Apps menu entry
-- **Omascribe control panel** — bar widget with live recording status, quick actions, and recent meetings
-- Desktop notifications for recording events
+If the desktop window can't run on your system, setup says why and installs the terminal app. Once you've added what's missing, run `integrations/desktop/install.sh`, followed on Omarchy by `integrations/omarchy/install.sh`.
 
-The control panel plugin lives at `integrations/omarchy/omascribe-control/` and
-is installed by `./setup.sh` into `~/.config/omarchy/plugins/`.
+On Omarchy, setup also adds `SUPER+M` to open Omascribe, and a bar widget with the recording timer, quick actions and recent meetings. It backs up your key bindings and bar layout before changing them.
 
-## Usage
+**3. Check that it hears you.** Open **Omascribe** from your app launcher, or run `omascribe-desktop`. Play a video, click **Record**, say a few words and click **Stop**. The first time, it downloads the Whisper model (about 140 MB), then your note appears.
 
-```
-omascribe
-```
+If `omascribe-desktop` isn't found, add `~/.local/bin` to your `PATH`.
+
+### Choose where your notes go
+
+Set your folders in **Settings → Folders**, for example to a folder in your Obsidian vault. Until you do, the desktop window uses `notes`, `recordings` and `transcripts` in your home folder, while the terminal app uses folders with those names wherever you start it.
+
+Recordings are kept until you delete them. They're uncompressed, so expect several hundred megabytes an hour.
+
+## The desktop window
+
+Click **Record**, write what matters while people talk, and click **Stop**. Your notes and the transcript become a meeting in your notes folder.
+
+| Key | Action |
+|-----|--------|
+| `Ctrl+R` | Record, or stop |
+| `Ctrl+N` | New note |
+| `Ctrl+T` | Show the transcript |
+| `/` | Search |
+| `Delete` | Delete the selected meeting |
+| `Ctrl+,` | Settings |
+| `Esc` | Back |
+| `Ctrl+Q` | Close |
+
+- **You don't have to wait.** While a meeting is being written up, you can keep typing in it or record the next one. If you close the window, it finishes in the background.
+- **Saved meetings can be edited.** Only the part you edit changes in the Markdown file, and the first edit keeps a copy of the original in `~/.local/share/omascribe/originals`. If the file was changed elsewhere, such as in Obsidian, Omascribe won't overwrite it. Parts with formatting the editor can't keep, such as tables, are shown but can't be edited.
+- **Deleted meetings go to the Trash**, with their transcript. The recording stays in your recordings folder.
+- **Notes that aren't meetings yet** are in `~/.local/share/omascribe/drafts`.
+- **For scripts and key bindings:** `omascribe-desktop --record`, `--settings` or `--open NOTE.md`. If the window is already open, it goes there.
+
+## The terminal app
+
+Run `omascribe`.
 
 | Key | Action |
 |-----|--------|
@@ -58,27 +116,17 @@ omascribe
 | `/` | Search |
 | `1` / `2` | Focus Meetings / Note pane |
 
-During recording, write notes in the text area — they're fed to the AI as extra context.
+While recording, write notes in the text area; the AI uses them as extra context.
 
-Recordings being transcribed are listed at the top of the Meetings pane with their current stage and elapsed time — including ones running in another Omascribe window. If Omascribe is closed mid-transcription, the recording stays listed as **Interrupted**: press `R` to transcribe it again or `d` to dismiss it (the audio file is kept).
+Recordings being transcribed are listed at the top of the Meetings pane. If Omascribe is closed before one is finished, it stays listed as **Interrupted**: press `R` to transcribe it again, or `d` to dismiss it (the audio file is kept).
 
-## AI Setup
+## Summaries
 
-Cloud (fast, recommended):
-```bash
-./setup_cloud.sh
-# or press `,` in the app and pick a provider
-```
+Pick the AI in **Settings → Summary** (in the terminal app: `,` → AI). An API key can be pasted there or set as an environment variable, such as `ANTHROPIC_API_KEY`. `./setup_cloud.sh` does the same from the command line.
 
-Local (free, private, slower):
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-ollama pull llama3.2:3b
-```
+For free, private summaries, install [Ollama](https://ollama.com/download/linux), run `ollama pull llama3.2:3b`, and pick Ollama. It's slower, and needs a fairly capable computer for long meetings.
 
-Or skip AI entirely — set `ai_provider: none` in settings for transcription-only.
-
-Claude through an OpenAI-compatible endpoint — `ai_model: haiku | sonnet | opus`:
+These run Claude, with `ai_model: haiku | sonnet | opus`:
 
 | `ai_provider` | Key | Notes |
 |---|---|---|
@@ -86,48 +134,15 @@ Claude through an OpenAI-compatible endpoint — `ai_model: haiku | sonnet | opu
 | `deepinfra` | `DEEPINFRA_API_KEY` | DeepInfra's OpenAI-compatible API. |
 | `claude-code` | none | Runs Claude Code headless (`claude -p`) with whatever account the local `claude` CLI is logged into — e.g. your Claude Pro/Max subscription. No tools, no MCP servers, no settings/hooks, nothing saved to session history. Also suggests a title (when you didn't type one) and adds a topic-by-topic **Discussion** section to the note. |
 
-Both are small subclasses of `OpenAICompatibleSummarizer` (a base URL, an env
+The first two are small subclasses of `OpenAICompatibleSummarizer` (a base URL, an env
 var and a tier → model-id table), so another OpenAI-compatible host is a few
 lines.
 
-## Cloud transcription (optional)
+## Transcription
 
-Local Whisper is the default. For faster transcription with **speaker
-labels** (`Speaker A:` / `Speaker B:`, which also lets the summary name who
-owns each action item), switch to [AssemblyAI](https://www.assemblyai.com/):
+Whisper runs on your computer by default. Bigger models are more accurate and slower; change the model in Settings.
 
-```yaml
-transcriber: assemblyai       # whisper (default) | assemblyai
-```
-
-Set `ASSEMBLYAI_API_KEY` in the environment (or `assemblyai_api_key` in the
-config, or Settings → AI → Transcription). The recording is uploaded as 16 kHz
-mono FLAC — lossless for speech recognition and about a tenth of the WAV's
-size — with retries if the connection drops. Audio leaves your machine in this
-mode; use Whisper for meetings that must not.
-
-Whisper is an install extra, so a cloud-only install needs no torch:
-
-```bash
-pip install -e ".[assemblyai]"     # cloud transcription only
-pip install -e ".[live]"           # free local live transcript
-pip install -e ".[all]"            # everything, including Whisper (what setup.sh installs)
-```
-
-### Desktop window
-
-A desktop version that works alongside the terminal app, with the same settings, notes and recordings folders. You can record a meeting while writing notes on its page, follow the live transcript in a side panel, and go back to edit any saved meeting.
-
-- **Recording** belongs to a note. When you stop, your notes and the transcript become a meeting in your notes folder. You can keep typing, or record the next meeting, while that happens. If you close the window, it finishes in the background.
-- **Editing** a saved meeting changes only the part you edited in its Markdown file. The first time, the original is copied to `~/.local/share/omascribe/originals`. If the file was changed elsewhere, such as in Obsidian, Omascribe asks before loading the newer version and never overwrites it. A part with formatting the editor can't keep, such as a table, is shown but can't be edited.
-- **Deleting** a note, from its page or with the `Delete` key in the list, moves it and its transcript to the Trash. The recording stays.
-- **Notes that aren't meetings yet** are kept in `~/.local/share/omascribe/drafts`.
-- **Keys:** `Ctrl+R` record or stop, `Ctrl+N` new note, `Ctrl+T` transcript, `/` search, `Ctrl+,` settings, `Esc` back, `Ctrl+Q` close.
-- **From scripts and key bindings:** `omascribe-desktop --record`, `--settings` or `--open NOTE.md`. If the window is already open, it goes there.
-
-`./setup.sh` installs it and adds it to your app launcher. It needs GTK 3 and WebKitGTK 4.1 (`webkit2gtk-4.1` on Arch). If you add those later, run `integrations/desktop/install.sh`, then `integrations/omarchy/install.sh` on Omarchy.
-
-The interface is in `ui/`. After changing it, run `npm ci && npm run build` there and commit the result in `omascribe/gui/web`.
+[AssemblyAI](https://www.assemblyai.com/) is faster and labels the speakers (`Speaker A:`, `Speaker B:`), which also helps the summary say who agreed to do what. It's a paid service, and your audio is uploaded to it. Choose it in Settings, with a key from your AssemblyAI account.
 
 ### Live transcript while recording
 
@@ -138,7 +153,7 @@ live_local_model: small       # small (~100 MB) | large (~440 MB)
 ```
 
 Shows the transcript as the meeting happens, in a panel under your notes
-(Settings → AI → Live transcript). In combined mode the mic and system legs
+(Settings → Live transcript). In combined mode the mic and system legs
 are transcribed apart, so lines are labelled **You** and **Them**. The
 recording is never affected if live transcription has a problem.
 
@@ -163,8 +178,8 @@ auto_stop_minutes: 10         # 0 (default) = never
 ```
 
 Ends the recording by itself once neither the mic nor the system audio has
-had sound for that long (Settings → Audio). A minute before stopping, the
-recording view shows a countdown and a desktop notification; press **K** to
+had sound for that long (Settings → Recording). A minute before stopping, the
+recording view shows a countdown and a desktop notification; press **K**, or click **Keep recording** in the desktop window, to
 keep recording. The meeting is then processed as usual, with the trailing
 silence cut off first, so there are no minutes of nothing to upload or
 transcribe. (Whisper also tends to invent text in long silence.)
@@ -175,9 +190,7 @@ Typing or a noisy room can keep the recording going. Real meetings can have
 quiet breaks of several minutes, so very short timeouts risk ending a meeting
 early.
 
-## Output
-
-Notes are saved as markdown in `notes/`:
+## What a note looks like
 
 ```markdown
 ---
@@ -201,19 +214,39 @@ tags: [meeting, auto-generated]
 - Sarah to send preview link by tomorrow morning
 ```
 
-Full transcripts with timestamps are saved separately in `transcripts/`.
+Transcripts with timestamps are saved separately, in the transcripts folder.
 
-## Audio
+## If something goes wrong
 
-**Recording modes:** `combined` (mic + system, default), `mic`, `system`
+- **The other people are missing from the transcript.** Their sound is probably playing through a different output from the one being recorded. Omascribe warns you when it notices this. In Settings, set "Computer sound from" to "Whichever output is playing", and start the call before you start recording. The terminal app's **Audio Test** (`A`) records five seconds and tells you what it hears.
+- **You're missing from the transcript.** Choose your microphone in Settings instead of the system default.
+- **A meeting couldn't be processed.** The audio is safe. Open the note and click **Try again**.
+- **Anything else:** look in `~/.config/omascribe/errors.log`. Meeting titles and file names can appear in the logs, so check before sharing them.
 
-**Device selection:** Pick specific mic and output devices in Settings → Audio, or use system default.
+## Update or remove
 
-**Audio Test** (`A` from main view) records a 5-second clip and diagnoses whether your meeting app's audio is actually hitting the captured sink. Catches common traps like Zoom routing to a different output.
+To update, close Omascribe, then run this in its folder:
 
-## Configuration
+```bash
+git pull
+venv/bin/pip install -e ".[all]"
+integrations/desktop/install.sh
+integrations/omarchy/install.sh    # on Omarchy
+```
 
-Settings are stored in `~/.config/omascribe/config.yaml`:
+To remove it, delete the folder and:
+
+```bash
+rm ~/.local/bin/omascribe ~/.local/bin/omascribe-{desktop,panel,status}
+rm ~/.local/share/applications/*omascribe*.desktop
+rm ~/.local/share/icons/hicolor/scalable/apps/org.omascribe.Omascribe.svg
+```
+
+On Omarchy, also remove the `omascribe` lines from `~/.config/hypr/bindings.lua`, the `omascribe.control` entry from `~/.config/omarchy/shell.json`, and `~/.config/omarchy/plugins/omascribe.control`. Your settings are in `~/.config/omascribe`, and drafts and speech models in `~/.local/share/omascribe`. Your notes, recordings and transcripts stay where they are.
+
+## Configuration file
+
+Both apps save their settings in `~/.config/omascribe/config.yaml`, which you can also edit by hand:
 
 ```yaml
 ai_provider: anthropic        # none | openai | anthropic | openrouter | assemblyai | deepinfra | copilot | claude-code | local
@@ -235,12 +268,21 @@ auto_stop_minutes: 0          # stop after this many silent minutes (0 = never)
 
 ```bash
 python -m venv venv
-source venv/bin/activate
-pip install -e ".[all,dev]"
-pytest          # 127 tests
-ruff check omascribe/ tests/
+venv/bin/pip install -e ".[all,desktop,dev]"
+venv/bin/pytest
+venv/bin/ruff check omascribe/ tests/
 ```
+
+To skip the large Whisper download, use `.[assemblyai,live,cloud,desktop,dev]` instead.
+
+- `omascribe/session.py` (recording) and `omascribe/pipeline.py` (transcript and summary) are shared by both apps.
+- `omascribe/app.py` is the terminal app, built with Textual.
+- `omascribe/gui/` is the desktop window. Its interface is in `ui/`; after changing that, run `npm ci && npm run build` there and commit the result in `omascribe/gui/web`, so that installing never needs Node.
+
+## Credits
+
+Omascribe was created by [James Pember](https://github.com/jamespember/omascribe), with contributions from others. This fork adds the desktop window, the live transcript and stopping after silence.
 
 ## License
 
-MIT
+MIT. The desktop window includes other open-source software, listed in `omascribe/gui/web/LICENSES.txt`.

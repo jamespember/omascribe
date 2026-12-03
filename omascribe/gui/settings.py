@@ -58,8 +58,14 @@ WHISPER_MODELS = {
 
 
 def resolved(config: AppConfig) -> AppConfig:
-    """The config with its folders made absolute."""
-    return replace(config, **{name: str(resolve_dir(getattr(config, name))) for name in FOLDERS})
+    """The config with its folders made absolute. The default ones are created
+    when missing; a folder someone chose must exist, or it may be a typo or an
+    unmounted drive."""
+    folders = {name: resolve_dir(getattr(config, name)) for name in FOLDERS}
+    for name, path in folders.items():
+        if getattr(config, name) == getattr(AppConfig, name):
+            path.mkdir(parents=True, exist_ok=True)
+    return replace(config, **{name: str(path) for name, path in folders.items()})
 
 
 def load_for_editing() -> AppConfig:

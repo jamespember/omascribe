@@ -81,3 +81,14 @@ def test_a_value_or_device_we_do_not_list_stays_selected():
     page = settings.describe()
     assert {"value": 7, "label": "7 (set in config.yaml)", "disabled": False} in field(page, "auto_stop_minutes")["options"]
     assert "not connected" in field(page, "mic_device")["options"][-1]["label"]
+
+
+def test_a_brand_new_user_can_record_and_change_settings(tmp_path, monkeypatch):
+    from omascribe.gui.controller import window_config
+
+    get_config_path().unlink()
+    monkeypatch.chdir(tmp_path)
+    ready = window_config()
+    assert ready.notes_dir == str(tmp_path / "notes") and (tmp_path / "recordings").is_dir()
+    settings.change({"auto_stop_minutes": 10})
+    assert load_config().notes_dir == "notes"  # still the default, not a fixed path
