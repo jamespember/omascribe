@@ -156,6 +156,7 @@ class NoteMaker:
         metadata: Optional[dict] = None,
         user_notes: str = "",
         summary_input: Optional[str] = None,
+        started_at: Optional[datetime] = None,
     ) -> tuple[str, str, Optional[str]]:
         """Create a markdown note and separate transcript file.
         
@@ -169,15 +170,18 @@ class NoteMaker:
             summary_input: What the summariser reads, when it should differ
                 from transcript_text (e.g. with speaker labels). Word counts
                 still come from transcript_text.
+            started_at: When the meeting started, for the note's date and
+                time. Defaults to now.
             
         Returns:
             Tuple of (note_path, transcript_path, error_message). error_message is None if no error occurred.
         """
         now = datetime.now()
+        when = started_at or now
         
         auto_title = title is None
         if title is None:
-            title = f"Meeting {now.strftime('%Y-%m-%d %H:%M')}"
+            title = f"Meeting {when.strftime('%Y-%m-%d %H:%M')}"
         
         logger.info(f"Creating note: {title}")
         logger.debug(f"Transcript length: {len(transcript_text.split())} words")
@@ -229,7 +233,7 @@ class NoteMaker:
         transcript_path = self.transcripts_dir / transcript_filename
         transcript_content = self._generate_transcript_file(
             title=title,
-            date=now,
+            date=when,
             duration=duration,
             formatted_transcript=formatted_transcript,
             recording_file=recording_file
@@ -242,7 +246,7 @@ class NoteMaker:
         note_path = self.output_dir / note_filename
         note_content = self._generate_note_file(
             title=title,
-            date=now,
+            date=when,
             duration=duration,
             summary=summary,
             transcript_filename=transcript_filename,

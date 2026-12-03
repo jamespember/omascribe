@@ -324,6 +324,14 @@ def ensure_model_async(model: LocalModel, root: Optional[Path] = None) -> bool:
     return False
 
 
+def prefetch_model(config) -> None:
+    """Download the local live model before the first recording needs it."""
+    if config.live_transcription and config.live_engine == "local":
+        model = LOCAL_MODELS.get(config.live_local_model)
+        if model is not None and not ensure_model_async(model):
+            logger.info(f"live: downloading {model.name} in the background")
+
+
 def load_recognizer(model: LocalModel, root: Optional[Path] = None):
     """The shared recognizer for a model and the lock that serialises decoding."""
     root = root or models_dir()

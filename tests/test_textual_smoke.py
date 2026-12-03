@@ -19,6 +19,7 @@ import pytest
 pytest.importorskip("textual", reason="run `pip install -e .[all,dev]` to enable Textual smoke tests")
 
 from omascribe.app import OmascribeApp, NoteViewer, RecordingView  # noqa: E402  (deliberate import-after-skip)
+from omascribe.session import RecordingSession  # noqa: E402
 from omascribe.settings import SettingsScreen  # noqa: E402
 from textual.widgets import Input, ListView  # noqa: E402
 
@@ -155,7 +156,7 @@ async def test_stop_failure_restores_library_view(tmp_path, monkeypatch):
     app = OmascribeApp()
     async with app.run_test() as pilot:
         await pilot.pause()
-        app.recorder = FailingRecorder()
+        app.session = RecordingSession(app.config, FailingRecorder())
         app.is_recording = True
         app.recording_start_time = 1.0
         app.query_one("#main-panels").display = False
@@ -341,12 +342,14 @@ async def test_live_transcript_panel_renders_turns(tmp_path, monkeypatch):
         await app.mount(RecordingView(live=True))
         await pilot.pause()
 
-        app._live = LiveTranscriber([LiveLeg("You", None), LiveLeg("Them", None)], assemblyai_backend("k"),
-                                    on_update=app._mark_live_dirty)
-        them = app._live.make_stream(1, 1, offset=0.0)
+        app.session = RecordingSession(app.config, None, on_live_change=app._mark_live_dirty)
+        app.session.live = live = LiveTranscriber(
+            [LiveLeg("You", None), LiveLeg("Them", None)], assemblyai_backend("k"),
+            on_update=app.session.live_changed)
+        them = live.make_stream(1, 1, offset=0.0)
         them.handle_message({"type": "Turn", "turn_order": 0, "transcript": "Can you [hear] me?",
                              "end_of_turn": True, "words": [{"start": 61000, "end": 62000}]})
-        you = app._live.make_stream(0, 1, offset=0.0)
+        you = live.make_stream(0, 1, offset=0.0)
         you.handle_message({"type": "Turn", "turn_order": 0, "transcript": "Yes I",
                             "end_of_turn": False, "words": [{"start": 63000, "end": 63500}]})
         app._render_live_transcript()
@@ -356,8 +359,8 @@ async def test_live_transcript_panel_renders_turns(tmp_path, monkeypatch):
         assert "01:01 Them: Can you [hear] me?" in text
         assert "01:03 You: Yes I" in text
 
-        app._stop_live_transcript()
-        assert app._live is None
+        app.session.stop_monitors()
+        assert app.session.live is None
         app.exit()
 
 
@@ -424,17 +427,18 @@ async def test_auto_stop_warns_then_stops_and_trims(tmp_path, monkeypatch):
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         app.config.auto_stop_minutes = 1
-        app.recorder = Recorder()
+        app.session = session = RecordingSession(app.config, Recorder())
         app.is_recording = True
         now = time.time()
+        session.started_at = now - 600
         app.recording_start_time = now - 600
         app.query_one("#main-panels").display = False
         await app.mount(RecordingView(auto_stop=True))
         await pilot.pause()
 
         # 40 s of silence against a 60 s timeout: inside the 30 s warning.
-        app._silence = SilenceDetector(now - 40)
-        app._silence.feed("mic", 0.01, now - 40)
+        session.silence = SilenceDetector(now - 40)
+        session.silence.feed("mic", 0.01, now - 40)
         app._check_auto_stop()
         banner = app.query_one("#auto-stop-warning", Static)
         assert banner.display and "Stopping in 2" in str(banner.render())  # ~20 s left
@@ -443,12 +447,12 @@ async def test_auto_stop_warns_then_stops_and_trims(tmp_path, monkeypatch):
         await pilot.press("k")
         await pilot.pause()
         assert not banner.display
-        assert app._silence.silent_for(time.time()) < 2
+        assert session.silence.silent_for(time.time()) < 2
 
         # Now 61 s of silence, last sound 300 s into the recording.
-        app._silence = SilenceDetector(now - 300)
-        app._silence.feed("mic", 0.01, now - 300)
-        app._silence.activity(now - 300)
+        session.silence = SilenceDetector(now - 300)
+        session.silence.feed("mic", 0.01, now - 300)
+        session.silence.activity(now - 300)
         app._check_auto_stop()
         await pilot.pause()
 

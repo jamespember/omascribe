@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Omascribe - Lazygit-inspired TUI redesign."""
 
-import math
 import sys
+import threading
 import time
 import subprocess
 import os
@@ -20,17 +20,14 @@ from textual.screen import Screen, ModalScreen
 from textual import work
 from rich.markup import escape
 
-from omascribe.recorder import AudioRecorder, list_active_sink_inputs
-from omascribe.transcriber import build_transcriber, format_segments, format_timestamp
-from omascribe.note_maker import NoteMaker
+from omascribe.recorder import AudioRecorder
+from omascribe.transcriber import format_timestamp
+from omascribe.pipeline import Pipeline
+from omascribe.session import RecordingSession, build_recorder
 from omascribe.config import load_config, save_config, AppConfig, validate_config
 from omascribe.settings import SettingsScreen
 from omascribe.logger import setup_logging, get_logger
-from omascribe.level_meter import MicLevelMeter
-from omascribe.auto_stop import TRIM_PADDING, SilenceDetector, trim_wav, warning_lead
-from omascribe.live_transcriber import (
-    LOCAL_MODELS, LiveLeg, LiveTranscriber, assemblyai_backend, ensure_model_async, local_backend,
-)
+from omascribe.live_transcriber import prefetch_model
 from omascribe.audio_test_screen import AudioTestScreen
 from omascribe.desktop import clear_status, notify_desktop, write_status
 from omascribe import jobs
@@ -1063,41 +1060,17 @@ class OmascribeApp(App):
         self.all_note_paths = []  # Store all note paths for filtering
         self.all_jobs: list[dict] = []  # Unfinished transcriptions (any app instance)
         self._jobs_signature: tuple = ()
-        self._current_job_id: Optional[str] = None
         self._jobs_interval = None
-        self._level_meter: Optional[MicLevelMeter] = None
-        self._system_level_meter: Optional[MicLevelMeter] = None
-        # Live transcript preview (AssemblyAI streaming), when enabled. The
-        # worker threads only set _live_dirty; a UI-side interval renders.
-        self._live: Optional[LiveTranscriber] = None
+        # The recording in progress: recorder, meters, live transcript and
+        # silence detection. Its callbacks come from worker threads.
+        self.session: Optional[RecordingSession] = None
+        # The live transcript's threads only set _live_dirty; an interval renders.
         self._live_dirty = False
         self._live_interval = None
-        # Auto-stop on silence (config.auto_stop_minutes). The detector is fed
-        # by the level meters; the 1 s timer tick decides.
-        self._silence: Optional[SilenceDetector] = None
         self._auto_stop_warned = False
-        self._pending_trim: Optional[float] = None
-        # Updates per second from the meter thread are >> our redraw budget.
-        # We coalesce to ~10 Hz by tracking the last render timestamp.
-        self._last_level_render = 0.0
-        self._last_system_level_render = 0.0
-        # Peak amplitude seen on each leg during the current recording —
-        # logged periodically so we can confirm in the log file that audio
-        # was actually flowing. Resets at start_recording time.
-        self._peak_mic_level = 0.0
-        self._peak_system_level = 0.0
-        self._last_peak_log = 0.0
-        # Whether we've already emitted the "system audio looks silent"
-        # warning for this recording session. Without this we'd spam the
-        # log every 5 seconds for entire meetings where the user is just
-        # talking (e.g. a 1:1 with no screen share). One warning is
-        # enough; the level meter bar is the live signal.
-        self._warned_silent_system = False
-        # Track apps we've already warned about routing to the wrong sink.
-        # Cleared at recording start. Prevents notification spam when an
-        # app keeps a stream open on a non-captured sink for the whole
-        # meeting.
-        self._warned_misrouted_apps: set[str] = set()
+        # Meter readings arrive faster than we want to redraw; per-leg time of
+        # the last one drawn.
+        self._last_level_render = {"mic": 0.0, "system": 0.0}
 
     def compose(self) -> ComposeResult:
         """Build the UI."""
@@ -1139,13 +1112,7 @@ class OmascribeApp(App):
         
         # Initialize recorder with config
         logger.info(f"Initializing audio recorder (mode: {self.config.recording_mode})")
-        self.recorder = AudioRecorder(
-            output_dir=self.config.recordings_dir,
-            mode=self.config.recording_mode,
-            dev_mode=self.dev_mode,
-            mic_device=self.config.mic_device or None,
-            system_device=self.config.system_device or None,
-        )
+        self.recorder = build_recorder(self.config, self.dev_mode)
         
         self._write_desktop_status("ready")
         
@@ -1187,10 +1154,11 @@ class OmascribeApp(App):
             except Exception:
                 pass
 
-        # Always stop the level meter on shutdown so its parec subprocess
-        # doesn't outlive the TUI.
-        self._stop_level_meter()
-        self._stop_live_transcript()
+        # Always stop the monitors on shutdown so their capture processes
+        # don't outlive the TUI.
+        self._stop_live_rendering()
+        if self.session is not None:
+            self.session.stop_monitors()
         clear_status()
     
     @staticmethod
@@ -1428,94 +1396,44 @@ class OmascribeApp(App):
     def update_audio_sources_panel(self) -> None:
         """Refresh the 'Audio sources' panel with what's currently playing.
 
-        Pulls `pactl list sink-inputs`, filters to the sink we're recording,
-        and shows app names. If nothing is routing to our sink, we say so
-        loudly — that's the user-actionable signal that the system-audio
-        leg won't capture other meeting participants.
+        If nothing is routing to our sink, we say so loudly — that's the
+        user-actionable signal that the system-audio leg won't capture other
+        meeting participants.
         """
-        if not self.is_recording or self.recorder is None:
+        if not self.is_recording or self.session is None:
             return
 
         try:
-            recording_view = self.query_one(RecordingView)
-            widget = recording_view.query_one("#audio-sources-list", Static)
+            widget = self.query_one(RecordingView).query_one("#audio-sources-list", Static)
         except Exception:
             return
 
         try:
-            target_sink = self.recorder.resolved_system_sink
-            active = list_active_sink_inputs(include_corked=False)
-            on_target = []
-            elsewhere = []
-            # active sink-inputs reference sinks by numeric index;
-            # we need to map to names to compare against the target.
-            from omascribe.recorder import _sink_index_to_name
-
-            idx_to_name = _sink_index_to_name()
-            for si in active:
-                sink_name = idx_to_name.get(si.sink, si.sink)
-                label = si.application or si.media_name or "?"
-                if target_sink and sink_name == target_sink:
-                    on_target.append(label)
-                else:
-                    elsewhere.append((label, sink_name))
-
+            routing = self.session.routing()
             lines = []
-            if on_target:
-                lines.append(
-                    f"[green]✓ Capturing:[/green] {', '.join(sorted(set(on_target)))}"
-                )
+            if routing.captured:
+                lines.append(f"[green]✓ Capturing:[/green] {escape(', '.join(sorted(set(routing.captured))))}")
             else:
-                lines.append(
-                    "[yellow]⚠ Nothing routing to the captured sink right now[/yellow]"
-                )
-            if elsewhere:
+                lines.append("[yellow]⚠ Nothing routing to the captured sink right now[/yellow]")
+            if routing.elsewhere:
                 # Surface mis-routed audio so the user can fix it on the fly
-                pairs = ", ".join(
-                    f"{app} → {sink}" for app, sink in elsewhere[:3]
-                )
-                lines.append(f"[red]Playing elsewhere:[/red] {pairs}")
+                pairs = ", ".join(f"{app} → {sink}" for app, sink in routing.elsewhere[:3])
+                lines.append(f"[red]Playing elsewhere:[/red] {escape(pairs)}")
             widget.update("\n".join(lines))
 
-            # Surface a TOAST notification when a meeting-style app appears
-            # on a non-captured sink for the first time. This is the
-            # high-stakes moment: "Zoom just opened on your laptop speakers
-            # instead of the Scarlett — your system audio is silent right
-            # now". We only fire once per app per recording session so we
-            # don't spam the user.
-            _MEETING_APP_HINTS = (
-                "zoom", "meet", "chrome", "chromium", "firefox", "teams",
-                "slack", "discord", "skype", "webex", "jitsi",
-            )
-            for app, sink_name in elsewhere:
-                if app in self._warned_misrouted_apps:
-                    continue
-                app_l = app.lower()
-                if not any(h in app_l for h in _MEETING_APP_HINTS):
-                    continue
-                self._warned_misrouted_apps.add(app)
-                msg = (
-                    f"⚠ {app} just started playing on {sink_name} — "
-                    f"you're capturing {target_sink}. "
-                    f"This audio will NOT be in your meeting notes."
-                )
-                logger.warning(f"misrouted-app alert: {msg}")
+            # A meeting app appearing on a non-captured sink is the
+            # high-stakes moment, so it also gets a toast, once per app.
+            for app, sink in routing.newly_missed:
                 notify_desktop(
                     "A meeting app is playing through a different output. Its audio will not be recorded.",
                     urgency="critical",
                     glyph="󰓃",
                 )
-                try:
-                    self.notify(msg, severity="warning", timeout=12)
-                except Exception:
-                    pass
-
-            # Also log so we have an audit trail after the recording finishes
-            logger.info(
-                f"audio sources @ {int(time.time() - (self.recording_start_time or 0))}s: "
-                f"on_target={on_target!r}, elsewhere={elsewhere!r}, "
-                f"target_sink={target_sink!r}"
-            )
+                self.notify(
+                    f"⚠ {app} just started playing on {sink} — you're capturing {routing.target}. "
+                    "This audio will NOT be in your meeting notes.",
+                    severity="warning", timeout=12, markup=False,
+                )
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"update_audio_sources_panel failed: {exc}")
 
@@ -1532,55 +1450,19 @@ class OmascribeApp(App):
         state = "SILENT" if level < 0.01 else "LOW" if level < 0.08 else "CLIP" if level >= 0.9 else "GOOD"
         return f"{bar}  {int(level * 100):3d}% {state}"
 
-    def _maybe_log_peaks(self) -> None:
-        """Once every ~5s, log the running peak levels so the file log can
-        confirm audio was actually flowing during a recording. This is what
-        makes 'I recorded for 12 minutes and only my voice came through'
-        diagnosable after the fact."""
+    def _render_level(self, leg: str, level: float) -> None:
+        """Draw a level-meter bar. Called from the meter threads."""
         now = time.monotonic()
-        if now - self._last_peak_log < 5.0:
+        if now - self._last_level_render[leg] < 0.08:
             return
-        self._last_peak_log = now
-        logger.info(
-            f"level-meter peaks (rolling 5s window): "
-            f"mic={self._peak_mic_level * 100:.0f}%, "
-            f"system={self._peak_system_level * 100:.0f}%"
-        )
-        # Only warn ONCE per recording about a flat system meter. After
-        # the first warning the live system-audio bar is the user's
-        # ongoing signal; we don't need to spam the log every 5s for an
-        # hour-long meeting where the user happens to be just talking
-        # (no shared video / screen-share / participants speaking).
-        if self._peak_system_level < 0.01 and not self._warned_silent_system:
-            logger.warning(
-                "level-meter: system audio peak < 1% in the last 5s — "
-                "monitor capture may be silent. Check what's playing "
-                "(this warning will not repeat for this recording)."
-            )
-            self._warned_silent_system = True
-        # Reset rolling peaks for the next window
-        self._peak_mic_level = 0.0
-        self._peak_system_level = 0.0
-
-    def _render_level(self, level: float) -> None:
-        """Render the mic level-meter bar. Called from the meter thread."""
-        if self._silence is not None:
-            self._silence.feed("mic", level, time.time())
-        if level > self._peak_mic_level:
-            self._peak_mic_level = level
-        self._maybe_log_peaks()
-
-        now = time.monotonic()
-        if now - self._last_level_render < 0.08:
-            return
-        self._last_level_render = now
+        self._last_level_render[leg] = now
 
         text = self._format_level_bar(level)
+        bar = "#level-meter-bar" if leg == "mic" else "#system-level-meter-bar"
 
         def _update():
             try:
-                view = self.query_one(RecordingView)
-                view.query_one("#level-meter-bar", Static).update(text)
+                self.query_one(RecordingView).query_one(bar, Static).update(text)
             except Exception:
                 pass  # view torn down; meter will be stopped shortly
 
@@ -1589,196 +1471,43 @@ class OmascribeApp(App):
         except Exception:
             pass
 
-    def _render_system_level(self, level: float) -> None:
-        """Render the system-audio level-meter bar. Called from the meter thread."""
-        if self._silence is not None:
-            self._silence.feed("system", level, time.time())
-        if level > self._peak_system_level:
-            self._peak_system_level = level
-        self._maybe_log_peaks()
-
-        now = time.monotonic()
-        if now - self._last_system_level_render < 0.08:
-            return
-        self._last_system_level_render = now
-
-        text = self._format_level_bar(level)
-
-        def _update():
-            try:
-                view = self.query_one(RecordingView)
-                view.query_one("#system-level-meter-bar", Static).update(text)
-            except Exception:
-                pass
-
-        try:
-            self.call_from_thread(_update)
-        except Exception:
-            pass
-
-    def _start_level_meter(self) -> None:
-        """Start both the mic and system-audio level meters and reset peaks."""
-        self._peak_mic_level = 0.0
-        self._peak_system_level = 0.0
-        self._last_peak_log = time.monotonic()
-
-        # Mic meter
-        if self._level_meter is None and self.config.recording_mode in ("mic", "combined"):
-            device = self.config.mic_device or None
-            logger.info(f"level-meter[mic]: starting on device={device or 'default'}")
-            meter = MicLevelMeter(on_level=self._render_level, device=device)
-            if not meter.is_available():
-                logger.warning(
-                    "level-meter[mic]: unavailable (no parec/pw-record); skipping"
-                )
-            else:
-                meter.start()
-                self._level_meter = meter
-
-        # System-audio meter: reads from the SAME monitor source the recorder is
-        # using, so the user sees exactly what's being captured to disk.
-        if (
-            self._system_level_meter is None
-            and self.config.recording_mode in ("system", "combined")
-            and self.recorder is not None
-        ):
-            sink = self.recorder.resolved_system_sink or self.config.system_device or None
-            monitor = None
-            if sink:
-                monitor = f"{sink}.monitor"
-            logger.info(
-                f"level-meter[system]: starting on sink={sink!r}, monitor={monitor!r}"
-            )
-            sys_meter = MicLevelMeter(on_level=self._render_system_level, device=monitor)
-            if not sys_meter.is_available():
-                logger.warning(
-                    "level-meter[system]: unavailable (no parec/pw-record); skipping"
-                )
-            else:
-                sys_meter.start()
-                self._system_level_meter = sys_meter
-
-    def _stop_level_meter(self) -> None:
-        """Stop both level meters and log the final peaks."""
-        # Final peak log so we have something even if we never hit the 5s window
-        logger.info(
-            f"level-meter: final peaks "
-            f"mic={self._peak_mic_level * 100:.0f}%, "
-            f"system={self._peak_system_level * 100:.0f}%"
-        )
-        for attr in ("_level_meter", "_system_level_meter"):
-            meter = getattr(self, attr, None)
-            if meter is not None:
-                try:
-                    meter.stop()
-                    logger.debug(f"level-meter: stopped {attr}")
-                except Exception as exc:
-                    logger.debug(f"level-meter: error stopping {attr}: {exc}")
-                setattr(self, attr, None)
-
-    def _start_live_transcript(self) -> None:
-        """Start the live transcript preview, if enabled. Never blocks recording."""
-        if not self.config.live_transcription or self._live is not None or self.recorder is None:
-            return
-        mode = self.config.recording_mode
-        mic = LiveLeg(speaker=None, device=self.config.mic_device or None)
-        sink = self.recorder.resolved_system_sink or self.config.system_device or None
-        # Without a monitor the "system" leg would silently fall back to the
-        # default source, i.e. the mic, and transcribe you twice.
-        system = LiveLeg(speaker=None, device=f"{sink}.monitor") if sink else None
-        if mode == "combined":
-            mic.speaker = "You"
-            legs = [mic]
-            if system is not None:
-                system.speaker = "Them"
-                legs.append(system)
-        elif mode == "system":
-            legs = [system] if system is not None else []
-        else:
-            legs = [mic]
-        if not legs:
-            self._show_live_status("No system audio source to transcribe")
-            return
-
-        current = self.recorder.current_file
-        sidecar = Path(current).with_suffix(".live.md") if current else None
-        if self.config.live_engine == "assemblyai":
-            backend = assemblyai_backend(self.config.assemblyai_api_key or os.getenv("ASSEMBLYAI_API_KEY") or "")
-        else:
-            backend = local_backend(self.config.live_local_model)
-        self._live = LiveTranscriber(
-            legs, backend, on_update=self._mark_live_dirty, on_status=self._live_status, sidecar=sidecar,
-        )
-        logger.info(
-            f"live: starting engine={self.config.live_engine} model={self.config.live_local_model} "
-            f"legs={[(l.speaker, l.device) for l in legs]}, sidecar={sidecar}"
-        )
-        self._live.start()
-        self._live_interval = self.set_interval(0.5, self._render_live_transcript)
-
-    def _prefetch_live_model(self) -> None:
-        """Download the local live model before the first recording needs it."""
-        if self.config.live_transcription and self.config.live_engine == "local":
-            model = LOCAL_MODELS.get(self.config.live_local_model)
-            if model is not None and not ensure_model_async(model):
-                logger.info(f"live: downloading {model.name} in the background")
-
-    def _stop_live_transcript(self, discard: bool = False) -> None:
+    def _stop_live_rendering(self) -> None:
         if self._live_interval is not None:
             self._live_interval.stop()
             self._live_interval = None
-        live, self._live = self._live, None
-        if live is None:
-            return
-        try:
-            # Final turns keep flushing to the sidecar in the background.
-            if discard:
-                live.discard()
-            else:
-                live.stop()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"live: error stopping: {exc}")
 
     def _mark_live_dirty(self) -> None:
         """Called from worker threads; rendering happens on the UI interval."""
         self._live_dirty = True
-        # Recognised words mean someone is talking, whatever the meters say.
-        if self._silence is not None:
-            self._silence.activity(time.time())
 
     def _check_auto_stop(self) -> None:
         """Warn, then stop, once no leg has had sound for auto_stop_minutes."""
-        if self._silence is None or not self.is_recording:
+        if self.session is None or not self.is_recording:
             return
-        now = time.time()
-        timeout = self.config.auto_stop_minutes * 60
-        silent = self._silence.silent_for(now)
-        if silent >= timeout:
+        quiet = self.session.check_silence()
+        if quiet is None:
+            if self._auto_stop_warned:
+                self._auto_stop_warned = False
+                self._set_auto_stop_warning("")
+            return
+        if quiet.stop:
             minutes = self.config.auto_stop_minutes
-            logger.info(f"auto-stop: no sound for {silent:.0f}s; stopping")
-            if self.recording_start_time is not None:
-                self._pending_trim = self._silence.last_activity - self.recording_start_time + TRIM_PADDING
             self.notify(f"Stopped after {minutes} min of silence. Processing the recording.",
                         severity="warning", timeout=15)
             notify_desktop(f"Recording stopped after {minutes} min of silence", glyph="󰏤")
             self.action_stop_recording()
             return
-        if silent >= timeout - warning_lead(timeout):
-            remaining = math.ceil(timeout - silent)
-            self._set_auto_stop_warning(
-                f"No sound for {int(silent // 60)}:{int(silent % 60):02d}. "
-                f"Stopping in {remaining}s. Press K to keep recording."
-            )
-            if not self._auto_stop_warned:
-                self._auto_stop_warned = True
-                logger.info(f"auto-stop: warning, stopping in {remaining}s")
-                self.notify(f"No sound detected. Recording stops in {remaining}s; press K to keep it going.",
-                            severity="warning", timeout=10)
-                notify_desktop(f"No sound detected. Recording stops in {remaining}s.",
-                               urgency="critical", glyph="󰏤")
-        elif self._auto_stop_warned:
-            self._auto_stop_warned = False
-            self._set_auto_stop_warning("")
+        self._set_auto_stop_warning(
+            f"No sound for {int(quiet.silent // 60)}:{int(quiet.silent % 60):02d}. "
+            f"Stopping in {quiet.remaining}s. Press K to keep recording."
+        )
+        if not self._auto_stop_warned:
+            self._auto_stop_warned = True
+            logger.info(f"auto-stop: warning, stopping in {quiet.remaining}s")
+            self.notify(f"No sound detected. Recording stops in {quiet.remaining}s; press K to keep it going.",
+                        severity="warning", timeout=10)
+            notify_desktop(f"No sound detected. Recording stops in {quiet.remaining}s.",
+                           urgency="critical", glyph="󰏤")
 
     def _set_auto_stop_warning(self, text: str) -> None:
         try:
@@ -1790,20 +1519,23 @@ class OmascribeApp(App):
 
     def action_keep_recording(self) -> None:
         """Reset the silence countdown (the user is still here)."""
-        if self._silence is None or not self.is_recording:
+        if self.session is None or self.session.silence is None or not self.is_recording:
             return
-        self._silence.activity(time.time())
+        self.session.keep_recording()
         if self._auto_stop_warned:
             self._auto_stop_warned = False
             self._set_auto_stop_warning("")
             self.notify("Still recording", severity="information")
 
     def _live_status(self, message: str, severity: str) -> None:
-        """Called from worker threads with problems worth showing."""
+        """Problems worth showing; from worker threads, or ours while starting."""
         def _show():
             self.notify(message, severity=severity, timeout=8)
-            if self._live is not None and not self._live.lines():
+            if self.session is not None and self.session.live is not None and not self.session.live.lines():
                 self._show_live_status(message)
+        if threading.get_ident() == self._thread_id:
+            self.call_after_refresh(_show)
+            return
         try:
             self.call_from_thread(_show)
         except Exception:
@@ -1817,10 +1549,11 @@ class OmascribeApp(App):
             pass
 
     def _render_live_transcript(self) -> None:
-        if not self._live_dirty or self._live is None:
+        live = self.session.live if self.session is not None else None
+        if not self._live_dirty or live is None:
             return
         self._live_dirty = False
-        lines = self._live.lines()
+        lines = live.lines()
         if not lines:
             return
         rendered = []
@@ -1901,12 +1634,13 @@ class OmascribeApp(App):
                 # Start the actual recorder FIRST. If it fails (bad device,
                 # missing tool, busy hardware) we want to surface the error
                 # without having torn down the main UI.
-                self.recorder.start_recording()
+                self.session = RecordingSession(
+                    self.config, self.recorder, on_level=self._render_level,
+                    on_live_change=self._mark_live_dirty, on_live_status=self._live_status,
+                )
+                self.session.start()
                 self.is_recording = True
-                self.recording_start_time = time.time()
-                # Reset mid-recording warning state for this session
-                self._warned_misrouted_apps = set()
-                self._warned_silent_system = False
+                self.recording_start_time = self.session.started_at
                 logger.info(
                     f"action_start_recording: recorder running, "
                     f"resolved_system_sink={self.recorder.resolved_system_sink!r}"
@@ -1945,16 +1679,14 @@ class OmascribeApp(App):
                 # Start timer updates (every 1 second)
                 self.timer_interval = self.set_interval(1.0, self.update_recording_timer)
 
-                # Start the live level meters (mic + system audio).
+                # Start the live level meters and the live transcript.
                 # Real-time visual feedback that audio is actually arriving
                 # — and CRUCIALLY that system-audio capture isn't silent.
                 self._auto_stop_warned = False
-                self._pending_trim = None
-                self._silence = (
-                    SilenceDetector(time.time()) if self.config.auto_stop_minutes > 0 else None
-                )
-                self._start_level_meter()
-                self._start_live_transcript()
+                self._live_dirty = False
+                self.session.start_monitors()
+                if self.session.live is not None:
+                    self._live_interval = self.set_interval(0.5, self._render_live_transcript)
 
                 # Refresh the "what is playing right now" list every 3 seconds
                 # so the user can see when meeting participants start/stop
@@ -1969,6 +1701,9 @@ class OmascribeApp(App):
                 
             except Exception as e:
                 logger.error(f"Failed to start recording: {e}", exc_info=True)
+                if self.session is not None:
+                    self.session.stop_monitors(discard=True)
+                    self.session = None
                 if self.recorder is not None and self.recorder.current_file is not None:
                     try:
                         self.recorder.cancel_recording()
@@ -1998,7 +1733,7 @@ class OmascribeApp(App):
     def _discard_recording(self) -> None:
         """Cancel recording and discard without processing."""
         logger.info("Cancelling recording")
-        if not self.is_recording or not self.recorder:
+        if not self.is_recording or self.session is None:
             return
         
         try:
@@ -2009,13 +1744,11 @@ class OmascribeApp(App):
             if self._routing_refresh_interval:
                 self._routing_refresh_interval.stop()
                 self._routing_refresh_interval = None
-            self._stop_level_meter()
-            self._stop_live_transcript(discard=True)
-            self._silence = None
-            self._pending_trim = None
+            self._stop_live_rendering()
 
             # Discard recording (kills processes, deletes files, no ffmpeg mix)
-            self.recorder.cancel_recording()
+            self.session.discard()
+            self.session = None
             self.is_recording = False
             self.recording_start_time = None
             logger.info("Recording cancelled successfully")
@@ -2049,7 +1782,8 @@ class OmascribeApp(App):
     def action_stop_recording(self) -> None:
         """Stop recording, get title if provided, and process."""
         logger.info("Stopping recording")
-        if self.recorder and self.is_recording:
+        session = self.session
+        if session is not None and self.is_recording:
             try:
                 # Get meeting title if provided
                 meeting_title = None
@@ -2076,13 +1810,12 @@ class OmascribeApp(App):
                 if self._routing_refresh_interval:
                     self._routing_refresh_interval.stop()
                     self._routing_refresh_interval = None
-                self._stop_level_meter()
-                self._stop_live_transcript()
-                self._silence = None
-                trim_after, self._pending_trim = self._pending_trim, None
+                self._stop_live_rendering()
 
                 # Stop recording
-                audio_path = self.recorder.stop_recording()
+                self.session = None
+                stopped = session.stop()
+                audio_path = stopped.audio_path
                 self.is_recording = False
                 self.recording_start_time = None
                 logger.info(f"Recording stopped. Audio saved to: {audio_path}")
@@ -2090,7 +1823,7 @@ class OmascribeApp(App):
                 # Surface per-leg silence warnings BEFORE the user navigates
                 # away. This is the bug that ate James' first real meeting:
                 # silent system-audio leg → transcript only has his voice.
-                if getattr(self.recorder, "last_system_silent", False):
+                if stopped.system_silent:
                     self.notify(
                         "⚠ System audio leg looked silent during this recording. "
                         "Other participants may be missing. Temp files preserved.",
@@ -2102,7 +1835,7 @@ class OmascribeApp(App):
                         urgency="critical",
                         glyph="󰓃",
                     )
-                if getattr(self.recorder, "last_mic_silent", False):
+                if stopped.mic_silent:
                     self.notify(
                         "⚠ Microphone leg looked silent during this recording. "
                         "Your voice may be missing. Temp files preserved.",
@@ -2113,11 +1846,6 @@ class OmascribeApp(App):
                         "Microphone audio looked silent. Your voice may be missing.",
                         urgency="critical",
                         glyph="󰍭",
-                    )
-                preserved = getattr(self.recorder, "last_temp_files", [])
-                if preserved:
-                    logger.warning(
-                        f"Preserved temp files for manual recovery: {preserved}"
                     )
 
                 self.is_processing = True
@@ -2141,12 +1869,12 @@ class OmascribeApp(App):
                 # Process in background
                 self.notify("Processing recording...", severity="information")
                 notify_desktop("Recording stopped. Transcription is processing.", glyph="󰄬")
-                self.process_recording(audio_path, meeting_title, user_notes, trim_after=trim_after)
+                self.process_recording(audio_path, meeting_title, user_notes, trim_after=stopped.trim_after)
                 
             except Exception as e:
                 logger.error(f"Failed to stop recording: {e}", exc_info=True)
                 self.notify(f"Failed to stop recording: {e}", severity="error")
-                if self.recorder.last_temp_files:
+                if session.recorder.last_temp_files:
                     self.notify(
                         "Separate mic/system recovery files were preserved in the recordings directory.",
                         severity="warning",
@@ -2175,321 +1903,44 @@ class OmascribeApp(App):
         ``trim_after`` (seconds) cuts the trailing silence of an auto-stopped
         recording before anything else sees the file.
         """
-        logger.info(f"Processing recording: {audio_path}")
+        def on_stage(stage: str) -> None:
+            # "Transcribing audio with Whisper base" also gets a toast: it's the long one.
+            self.call_from_thread(self._set_processing_stage, f"󰄬  {stage}…")
+            if stage.startswith("Transcribing"):
+                self.call_from_thread(self.notify, f"{stage} (this may take a few minutes)...",
+                                      severity="information")
+
+        def on_transcribed(words: int) -> None:
+            self.call_from_thread(self.notify, f"✓ Transcribed {words} words. Generating AI summary...",
+                                  severity="information")
+
         try:
-            self._current_job_id = jobs.create_job(audio_path, meeting_title, user_notes)
-        except OSError as exc:
-            logger.warning(f"Could not register transcription job: {exc}")
-            self._current_job_id = None
-        self.call_from_thread(self.refresh_jobs)
-        if trim_after is not None:
-            # Atomic replace: a crash here leaves the whole recording, and
-            # the job registered above can still be retried.
-            self.call_from_thread(self._set_processing_stage, "󰏤  Trimming trailing silence…")
-            trim_wav(Path(audio_path), trim_after)
-        try:
-            engine = self.transcriber.describe()
-            if self.config.transcriber == "whisper":
-                # Load Whisper model (if not already loaded)
-                logger.info("Loading Whisper model")
-                self.call_from_thread(self._set_processing_stage, f"󰄬  Loading {engine}…")
-                self.call_from_thread(self.notify, f"Loading {engine} model...", severity="information")
-                self.transcriber.load_model()
-            
-            # Transcribe
-            logger.info(f"Starting transcription ({engine})")
-            self.call_from_thread(self._set_processing_stage, f"󰄬  Transcribing audio with {engine}…")
-            self.call_from_thread(self.notify, f"Transcribing audio with {engine} (this may take a few minutes)...", severity="information")
-            result = self.transcriber.transcribe(audio_path)
-            
-            word_count = len(result.text.split())
-            logger.info(f"Transcription complete: {word_count} words")
-            self.call_from_thread(self.notify, f"✓ Transcribed {word_count} words. Generating AI summary...", severity="information")
-            
-            # Format transcript
-            formatted = format_segments(result.segments)
-            
-            # Generate note with AI summary (pass custom title if provided)
-            logger.info("Creating note with AI summary")
-            stage = (
-                "󰄬  Summarising with Claude Code…"
-                if self.config.ai_provider == "claude-code"
-                else "󰄬  Generating meeting note…"
+            done = self.pipeline.process(
+                audio_path, meeting_title, user_notes, trim_after=trim_after,
+                on_stage=on_stage, on_transcribed=on_transcribed,
             )
-            self.call_from_thread(self._set_processing_stage, stage)
-            duration = result.duration or (result.segments[-1].end if result.segments else 0)
-            note_path, transcript_path, ai_error = self.note_maker.create_note(
-                transcript_text=result.text,
-                formatted_transcript=formatted,
-                duration=duration,
-                title=meeting_title,
-                user_notes=user_notes,
-                summary_input=result.speaker_text(),
-            )
-            
-            # Update UI
-            if ai_error:
-                logger.warning(f"Note created but AI summarization failed: {ai_error}")
-                self.call_from_thread(self.notify, f"⚠ Note created but {ai_error}", severity="warning")
-                self.call_from_thread(self.notify, f"Check ~/.config/omascribe/errors.log for details", severity="warning")
+            if done.ai_error:
+                self.call_from_thread(self.notify, f"⚠ Note created but {done.ai_error}", severity="warning")
+                self.call_from_thread(self.notify, "Check ~/.config/omascribe/errors.log for details", severity="warning")
                 notify_desktop("Note saved, but AI summarization failed. Click to inspect it.", urgency="critical")
             else:
-                logger.info(f"Note created successfully: {note_path}")
-                logger.info(f"Transcript saved: {transcript_path}")
-                self.call_from_thread(self.notify, f"✓ Note created: {Path(note_path).name}", severity="information")
+                self.call_from_thread(self.notify, f"✓ Note created: {Path(done.note_path).name}", severity="information")
                 notify_desktop("Your note and transcript are ready.", glyph="󰈙")
-            if self._current_job_id:
-                jobs.remove_job(self._current_job_id)
             self.call_from_thread(self.load_meetings)
-            
         except Exception as e:
-            if self._current_job_id:
-                try:
-                    jobs.fail_job(self._current_job_id, str(e))
-                except OSError:
-                    pass
-            logger.error(f"Error processing recording: {e}", exc_info=True)
+            # Already logged, and its job is marked as failed.
             self.call_from_thread(self.notify, f"Error processing: {e}", severity="error")
             notify_desktop("Processing failed. Click to open the app and check the private log.", urgency="critical")
-            
         finally:
             self._write_desktop_status("ready")
             self.is_processing = False
-            self._current_job_id = None
             try:
                 self.call_from_thread(self._set_processing_stage, "")
                 self.call_from_thread(self.refresh_jobs)
                 self.call_from_thread(self.refresh_bindings)
             except Exception:
                 pass
-    
-    def _open_in_new_terminal(self, editor: str, file_path: str) -> bool:
-        """
-        Open editor in a new terminal window.
-        
-        Returns:
-            True if successfully opened in new terminal, False otherwise
-        """
-        import shutil
-        
-        # If running inside tmux, open editor in a new tmux window
-        if os.getenv("TMUX"):
-            try:
-                subprocess.Popen(["tmux", "new-window", "--", editor, file_path])
-                return True
-            except Exception:
-                pass  # Fall through to terminal detection
-        # Try to detect terminal emulator (check $TERMINAL first, then common terminals)
-        terminal = os.getenv('TERMINAL')
-        
-        terminal_commands = {
-            'alacritty': ['alacritty', '-e', editor, file_path],
-            'kitty': ['kitty', editor, file_path],
-            'ghostty': ['ghostty', '-e', editor, file_path],
-            'wezterm': ['wezterm', 'start', '--', editor, file_path],
-            'foot': ['foot', editor, file_path],
-            'gnome-terminal': ['gnome-terminal', '--', editor, file_path],
-            'konsole': ['konsole', '-e', editor, file_path],
-            'xterm': ['xterm', '-e', editor, file_path],
-            'urxvt': ['urxvt', '-e', editor, file_path],
-            'st': ['st', '-e', editor, file_path],
-        }
-        
-        # If $TERMINAL is set and exists, try it first
-        if terminal:
-            terminal_name = Path(terminal).name
-            if terminal_name in terminal_commands:
-                try:
-                    subprocess.Popen(terminal_commands[terminal_name])
-                    return True
-                except Exception:
-                    pass  # Fall through to auto-detection
-        
-        # Auto-detect by checking which terminals are available
-        for term_name, cmd in terminal_commands.items():
-            if shutil.which(term_name):
-                try:
-                    subprocess.Popen(cmd)
-                    return True
-                except Exception:
-                    continue
-        
-        return False
-    
-    def action_open_in_editor(self) -> None:
-        """Open selected note in editor in a new terminal window."""
-        viewer = self.query_one("#note-viewer", NoteViewer)
-        if viewer.current_note:
-            import shutil
-            
-            editor = self.config.editor
-            file_path = str(viewer.current_note)
-            
-            # Check if editor exists
-            if not shutil.which(editor):
-                self.notify(f"✗ Editor '{editor}' not found. Update in settings (,) or install it.", severity="error")
-                return
-            
-            # Try to open in new terminal window
-            try:
-                if self._open_in_new_terminal(editor, file_path):
-                    self.notify(f"✓ Opened in {editor}", severity="information")
-                else:
-                    # Fallback: open in same terminal (will replace TUI temporarily)
-                    subprocess.Popen([editor, file_path])
-                    self.notify(f"⚠ Opened in {editor} (same terminal - no terminal emulator detected)", severity="warning")
-            except Exception as e:
-                self.notify(f"✗ Failed to open editor: {e}", severity="error")
-        else:
-            self.notify("No note selected", severity="warning")
-    
-    def action_copy_to_clipboard(self) -> None:
-        """Copy selected note to clipboard."""
-        viewer = self.query_one("#note-viewer", NoteViewer)
-        if viewer.current_note:
-            try:
-                with open(viewer.current_note, 'r') as f:
-                    content = f.read()
-                
-                # Try clipboard tools in order: wl-copy (Wayland), xclip, xsel
-                import shutil
-                
-                if shutil.which('wl-copy'):
-                    # Wayland (Hyprland, Sway, etc.)
-                    process = subprocess.Popen(
-                        ['wl-copy'],
-                        stdin=subprocess.PIPE
-                    )
-                    process.communicate(content.encode())
-                    self.notify("✓ Copied to clipboard", severity="information")
-                elif shutil.which('xclip'):
-                    # X11 with xclip
-                    process = subprocess.Popen(
-                        ['xclip', '-selection', 'clipboard'],
-                        stdin=subprocess.PIPE
-                    )
-                    process.communicate(content.encode())
-                    self.notify("✓ Copied to clipboard", severity="information")
-                elif shutil.which('xsel'):
-                    # X11 with xsel
-                    process = subprocess.Popen(
-                        ['xsel', '--clipboard'],
-                        stdin=subprocess.PIPE
-                    )
-                    process.communicate(content.encode())
-                    self.notify("✓ Copied to clipboard", severity="information")
-                else:
-                    self.notify("Install wl-clipboard (Wayland) or xclip/xsel (X11)", severity="error")
-                    
-            except Exception as e:
-                self.notify(f"Failed to copy: {e}", severity="error")
-        else:
-            self.notify("No note selected", severity="warning")
-    
-    def action_show_in_folder(self) -> None:
-        """Show selected note in file manager and focus on the file."""
-        viewer = self.query_one("#note-viewer", NoteViewer)
-        if viewer.current_note:
-            try:
-                import shutil
-                file_path = str(viewer.current_note.absolute())
-                folder = str(viewer.current_note.parent)
 
-                # If a terminal file browser is configured, use it
-                terminal_browser = self.config.terminal_file_browser
-                if terminal_browser and shutil.which(terminal_browser):
-                    if self._open_in_new_terminal(terminal_browser, folder):
-                        self.notify(
-                            f"Opened in {terminal_browser}", severity="information"
-                        )
-                        return
-
-                # Try to detect file manager and use --select flag
-                # This focuses on the specific file instead of just opening the folder
-                file_managers = [
-                    (['dolphin', '--select', file_path], 'dolphin'),  # KDE
-                    (['nautilus', '--select', file_path], 'nautilus'),  # GNOME
-                    (['nemo', file_path], 'nemo'),  # Cinnamon
-                    (['thunar', file_path], 'thunar'),  # XFCE
-                    (['pcmanfm', '--select', file_path], 'pcmanfm'),  # LXDE
-                ]
-                
-                # Try each file manager
-                opened = False
-                for cmd, fm_name in file_managers:
-                    if shutil.which(cmd[0]):
-                        subprocess.Popen(cmd)
-                        self.notify(f"Opened in {fm_name}", severity="information")
-                        return
-
-                # Fallback: try to auto-detect a terminal file browser
-                terminal_browsers = [
-                    "ranger",
-                    "yazi",
-                    "lf",
-                    "nnn",
-                    "vifm",
-                    "mc",
-                    "vidir",
-                    "joshuto",
-                    "broot",
-                ]
-                for browser in terminal_browsers:
-                    if shutil.which(browser):
-                        if self._open_in_new_terminal(browser, folder):
-                            self.notify(f"Opened in {browser}", severity="information")
-                            return
-                
-                # Fallback: just open the folder
-                subprocess.Popen(['xdg-open', folder])
-                self.notify(f"Opened folder (file manager doesn't support --select)", severity="information")
-
-            except Exception as e:
-                self.notify(f"Failed to open: {e}", severity="error")
-        else:
-            self.notify("No note selected", severity="warning")
-    
-    def action_copy_path(self) -> None:
-        """Copy the full absolute path of the selected note to clipboard."""
-        viewer = self.query_one("#note-viewer", NoteViewer)
-        if viewer.current_note:
-            try:
-                import shutil
-                file_path = str(viewer.current_note.absolute())
-                
-                # Try clipboard tools in order: wl-copy (Wayland), xclip, xsel
-                if shutil.which('wl-copy'):
-                    # Wayland (Hyprland, Sway, etc.)
-                    process = subprocess.Popen(
-                        ['wl-copy'],
-                        stdin=subprocess.PIPE
-                    )
-                    process.communicate(file_path.encode())
-                    self.notify(f"✓ Copied path to clipboard", severity="information")
-                elif shutil.which('xclip'):
-                    # X11 with xclip
-                    process = subprocess.Popen(
-                        ['xclip', '-selection', 'clipboard'],
-                        stdin=subprocess.PIPE
-                    )
-                    process.communicate(file_path.encode())
-                    self.notify(f"✓ Copied path to clipboard", severity="information")
-                elif shutil.which('xsel'):
-                    # X11 with xsel
-                    process = subprocess.Popen(
-                        ['xsel', '--clipboard'],
-                        stdin=subprocess.PIPE
-                    )
-                    process.communicate(file_path.encode())
-                    self.notify(f"✓ Copied path to clipboard", severity="information")
-                else:
-                    self.notify("Install wl-clipboard (Wayland) or xclip/xsel (X11)", severity="error")
-                    
-            except Exception as e:
-                self.notify(f"Failed to copy path: {e}", severity="error")
-        else:
-            self.notify("No note selected", severity="warning")
-    
     def action_retry_job(self) -> None:
         """Re-run transcription for an interrupted or failed recording."""
         job_item = self._highlighted_job_item()
@@ -2820,27 +2271,15 @@ class OmascribeApp(App):
         banner = self.query_one("#processing-banner", Static)
         banner.update(message)
         banner.display = bool(message)
-        if message and self._current_job_id:
-            stage = message.split("  ", 1)[-1].rstrip("…").strip()
-            try:
-                jobs.update_stage(self._current_job_id, stage)
-            except OSError:
-                pass
+        if message:
             self.refresh_jobs()
     
     def _build_pipeline(self) -> None:
         """(Re)build transcriber and note maker from the current config."""
-        self.transcriber = build_transcriber(self.config)
-        self.note_maker = NoteMaker(
-            output_dir=self.config.notes_dir,
-            transcripts_dir=self.config.transcripts_dir,
-            ai_provider=self.config.ai_provider,
-            ai_model=self.config.ai_model,
-            api_key=self.config.provider_api_key(),
-        )
+        self.pipeline = Pipeline(self.config)
         self.notes_dir = Path(self.config.notes_dir).expanduser()
         self.notes_dir.mkdir(parents=True, exist_ok=True)
-        self._prefetch_live_model()
+        prefetch_model(self.config)
 
     def handle_settings_closed(self, new_config: Optional[AppConfig]) -> None:
         """Handle settings screen closing."""
@@ -2853,13 +2292,7 @@ class OmascribeApp(App):
 
             # Reinitialize recorder if not currently recording
             if not self.is_recording:
-                self.recorder = AudioRecorder(
-                    output_dir=self.config.recordings_dir,
-                    mode=self.config.recording_mode,
-                    dev_mode=self.dev_mode,
-                    mic_device=self.config.mic_device or None,
-                    system_device=self.config.system_device or None,
-                )
+                self.recorder = build_recorder(self.config, self.dev_mode)
             
             # Reload meetings from potentially new directory
             self.load_meetings()
