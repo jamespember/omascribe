@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from omascribe.gui.library import Library, parse_transcript, snippet, split_frontmatter, split_note
+from omascribe.gui.library import Conflict, Library, _cut, edit_note, parse_transcript, snippet, split_frontmatter, split_note
 from omascribe.note_maker import NoteMaker
 
 
@@ -102,3 +102,94 @@ def test_drafts_cannot_overwrite_meetings(library):
         library.save_draft(library.list()[0]["id"], "x", "x")
     with pytest.raises(ValueError):
         library.delete_draft(library.list()[0]["id"])
+
+
+# -- editing saved meetings ---------------------------------------------------
+
+def only_meeting(library):
+    return library.get("meeting", library.list()[0]["id"])
+
+
+def test_cut_reassembles_the_exact_file(library):
+    write_meeting(library)
+    text = next(library.notes_dir.glob("*.md")).read_text()
+    for sample in (text, "", "just text", "# T\n\nx", "---\na: b\n---", text.replace("## AI Summary", "## Summary"),
+                   text + "\n## Full Transcript\n\nold"):
+        assert str(_cut(sample)) == sample
+
+
+def test_editing_one_part_leaves_every_other_line_alone(library):
+    write_meeting(library)
+    path = next(library.notes_dir.glob("*.md"))
+    path.chmod(0o640)
+    before = path.read_text()
+    note = only_meeting(library)
+
+    saved = library.save_meeting(note["id"], note["version"], ai=note["ai"].replace("twelve", "ten"))
+    assert path.read_text() == before.replace("twelve", "ten")
+    saved = library.save_meeting(note["id"], saved["version"], mine="- changed")
+    assert path.read_text() == before.replace("twelve", "ten").replace("- my point\n\n## My heading", "- changed")
+    library.save_meeting(note["id"], saved["version"], title='New "name"')
+    after = only_meeting(library)
+    assert (after["title"], after["mine"]) == ('New "name"', "- changed")
+    assert '# New "name"\n\n**Date:**' in path.read_text()
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert (library.originals_dir / path.name).read_text() == before  # the very first version
+
+
+def test_your_notes_can_be_added_and_removed(library):
+    write_meeting(library, user_notes="")
+    path = next(library.notes_dir.glob("*.md"))
+    before = path.read_text()
+    note = only_meeting(library)
+    saved = library.save_meeting(note["id"], note["version"], mine="hello")
+    assert "## User Notes\n\nhello\n\n## AI Summary" in path.read_text()
+    library.save_meeting(note["id"], saved["version"], mine="")
+    assert path.read_text() == before
+
+
+def test_a_note_changed_elsewhere_is_not_overwritten(library):
+    write_meeting(library)
+    note = only_meeting(library)
+    path = next(library.notes_dir.glob("*.md"))
+    path.write_text(path.read_text() + "\nfrom obsidian")
+    changed = path.read_text()
+    with pytest.raises(Conflict):
+        library.save_meeting(note["id"], note["version"], mine="x")
+    assert path.read_text() == changed and not library.originals_dir.exists()
+
+
+def test_text_that_would_move_the_sections_is_refused(library):
+    write_meeting(library)
+    note = only_meeting(library)
+    with pytest.raises(ValueError):
+        library.save_meeting(note["id"], note["version"], mine="a\n\n## AI Summary\n\nb")
+    assert only_meeting(library)["mine"] == note["mine"]
+
+
+def test_handwritten_notes_stay_plain():
+    assert edit_note("# T\n\nold\n", mine="new") == "# T\n\nnew\n"
+    assert edit_note("old\n", title="T") == '---\ntitle: "T"\n---\nold\n'
+
+
+# -- a draft becoming a meeting -------------------------------------------------
+
+def test_saving_a_draft_keeps_its_recording(library):
+    note_id = library.save_draft(None, "T", "a")["id"]
+    library.set_draft_audio(note_id, "/rec/x.wav")
+    library.save_draft(note_id, "T2", "b")
+    assert library.get("draft", note_id)["audio"] == "/rec/x.wav"
+
+
+def test_finishing_a_draft_carries_over_late_typing(library):
+    draft = library.save_draft(None, "", "first")["id"]
+    write_meeting(library, title="AI title", user_notes="first")
+    meeting = library.list()[-1]["id"] if library.list()[0]["kind"] == "draft" else library.list()[0]["id"]
+    library.save_draft(draft, "", "first\n\nsecond")
+    library.finish_draft(draft, meeting, None, "first")
+    [item] = library.list()
+    assert item["title"] == "AI title" and only_meeting(library)["mine"] == "first\n\nsecond"
+    # A save that was in flight when the draft was retired.
+    library.save_draft(draft, "My title", "third")
+    [item] = library.list()
+    assert item["title"] == "My title" and only_meeting(library)["mine"] == "third"

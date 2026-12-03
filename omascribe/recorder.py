@@ -248,10 +248,11 @@ def _sink_index_to_name() -> dict[str, str]:
 def _is_wav_effectively_silent(path: Path, threshold: int = 200) -> bool:
     """Sample a WAV file and return True if it appears to be all silence.
 
-    Reads up to ~1 second of audio from the start, middle and end of the
-    file (cheap, bounded I/O even for hour-long recordings) and returns
-    True only if the peak amplitude across all sampled regions is below
-    ``threshold`` (default ~-50 dBFS, well below any real noise floor).
+    Reads up to 60 one-second spots spread evenly from start to end (bounded
+    I/O even for hour-long recordings, and it stops at the first sound) and
+    returns True only if the peak amplitude in all of them is below
+    ``threshold`` (default ~-50 dBFS, well below any real noise floor). With
+    only a few spots, someone who spoke now and then looked silent.
 
     Used as a fast post-stop diagnostic so the app can warn the user that
     a leg of combined-mode capture produced no usable signal — without
@@ -273,10 +274,9 @@ def _is_wav_effectively_silent(path: Path, threshold: int = 200) -> bool:
             frames_per_probe = rate  # 1 second
             bytes_per_frame = 2 * channels
 
-            offsets = [0]
-            if n_frames > frames_per_probe * 3:
-                offsets.append(max((n_frames // 2) - (frames_per_probe // 2), 0))
-                offsets.append(max(n_frames - frames_per_probe, 0))
+            last = max(n_frames - frames_per_probe, 0)
+            probes = min(60, n_frames // frames_per_probe + 1)
+            offsets = sorted({last * i // max(probes - 1, 1) for i in range(probes)})
 
             peak = 0
             for off in offsets:

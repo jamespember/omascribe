@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import signal
 import sys
+import threading
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -27,8 +29,9 @@ except (ImportError, ValueError) as exc:
     )
 
 from ..config import load_config
-from ..logger import get_logger
-from .library import Library, data_dir, resolve_dir
+from ..logger import get_logger, setup_logging
+from .controller import Controller
+from .library import Conflict, Library, data_dir, resolve_dir
 
 logger = get_logger(__name__)
 
@@ -68,25 +71,70 @@ class Preferences:
         self.path.write_text(json.dumps(self.values, indent=2), encoding="utf-8")
 
 
+def slow(method):
+    """Run off the window's thread: starting and stopping audio takes a while."""
+    method.slow = True
+    return method
+
+
 class Api:
     """Methods the page can call. Every public method here is reachable."""
 
-    def __init__(self, window: "Window", library: Library, preferences: Preferences):
+    def __init__(self, window: "Window", controller: Controller, preferences: Preferences):
         self._window = window
-        self._library = library
+        self._controller = controller
+        self._library = controller.library
         self._preferences = preferences
 
     def list(self, query: str = "") -> list:
-        return self._library.list(query)
+        return self._controller.items(query)
 
     def get(self, kind: str, id: str) -> dict:
-        return self._library.get(kind, id)
+        return self._controller.note(kind, id)
 
     def save_draft(self, id: str | None, title: str, body: str) -> dict:
         return self._library.save_draft(id, title, body)
 
+    def save_meeting(self, id: str, version: str, title: str | None = None,
+                     mine: str | None = None, ai: str | None = None) -> dict:
+        try:
+            return self._library.save_meeting(id, version, title, mine, ai)
+        except Conflict:
+            return {"conflict": True}
+
     def delete_draft(self, id: str) -> None:
-        self._library.delete_draft(id)
+        self._controller.delete_draft(id)
+
+    def recording(self) -> dict | None:
+        return self._controller.recording()
+
+    def live_lines(self) -> list:
+        return self._controller.live_lines()
+
+    @slow
+    def start(self, id: str) -> None:
+        self._controller.start(id)
+
+    @slow
+    def stop(self) -> None:
+        self._controller.stop()
+
+    @slow
+    def discard(self) -> None:
+        self._controller.discard()
+
+    @slow
+    def enable_live(self) -> None:
+        self._controller.enable_live()
+
+    def keep_recording(self) -> None:
+        self._controller.keep_recording()
+
+    def retry(self, kind: str, id: str) -> None:
+        self._controller.retry(kind, id)
+
+    def dismiss(self, id: str) -> None:
+        self._controller.dismiss(id)
 
     def set_appearance(self, value: str) -> str:
         if value not in APPEARANCES:
@@ -97,8 +145,12 @@ class Api:
     def open_link(self, url: str) -> None:
         open_external(url)
 
+    def close_seen(self) -> None:
+        """The page got the close request and will call close() if it's time."""
+        self._window.close_seen()
+
     def close(self) -> None:
-        self._window.destroy()
+        self._window.leave()
 
 
 def open_external(url: str) -> None:
@@ -112,11 +164,9 @@ class Window(Gtk.ApplicationWindow):
         self.set_default_size(1080, 780)
         config = load_config()
         self.preferences = Preferences(data_dir() / "window.json")
-        self.api = Api(
-            self,
-            Library(resolve_dir(config.notes_dir), resolve_dir(config.transcripts_dir)),
-            self.preferences,
-        )
+        library = Library(resolve_dir(config.notes_dir), resolve_dir(config.transcripts_dir))
+        self.controller = Controller(library, emit=lambda event: GLib.idle_add(self._send, event))
+        self.api = Api(self, self.controller, self.preferences)
 
         context = WebKit2.WebContext.new_ephemeral()
         security = context.get_security_manager()
@@ -142,7 +192,10 @@ class Window(Gtk.ApplicationWindow):
         self.web.connect("decide-policy", self._on_policy)
         self.web.connect("context-menu", lambda *_: "--dev" not in sys.argv)
         self.connect("delete-event", self._on_close)
-        self._closing = False
+        self.web.connect("web-process-terminated", lambda web, _reason: web.load_uri(HOME_URI))
+        self._close_timer = 0
+        self._leaving = False
+        GLib.timeout_add(500, self._tick)
         self.add(self.web)
         self.web.load_uri(HOME_URI)
 
@@ -164,21 +217,51 @@ class Window(Gtk.ApplicationWindow):
         stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
         request.finish(stream, len(data), mime or "application/octet-stream")
 
+    def _tick(self) -> bool:
+        try:
+            self.controller.tick()
+        except Exception:  # noqa: BLE001 - the timer has to survive
+            logger.exception("desktop: tick failed")
+        return True
+
+    def _send(self, event: dict) -> bool:
+        """Deliver an event from the controller to the page."""
+        if event["type"] == "idle" and self._leaving:
+            self.destroy()
+            return False
+        # json.dumps escapes non-ASCII, so this is always a valid JS literal.
+        self._run_js(f"window.omascribeEvent && window.omascribeEvent({json.dumps(event)})")
+        return False
+
+    def _run_js(self, code: str) -> None:
+        self.web.evaluate_javascript(code, -1, None, None, None, None)
+
     def _on_call(self, _manager, value, reply) -> bool:
         """Answer with JSON text: ``{"ok": …}`` or ``{"error": …}``."""
-        method = "?"
-        try:
-            call = json.loads(value.to_string())
-            method = call["method"]
-            if method.startswith("_") or not callable(getattr(Api, method, None)):
-                raise ValueError("Unknown method")
-            answer = {"ok": getattr(self.api, method)(**call.get("args", {}))}
-        except FileNotFoundError:
-            answer = {"error": "That note no longer exists."}
-        except Exception as exc:
-            logger.error(f"desktop: {method} failed: {exc}", exc_info=True)
-            answer = {"error": str(exc)}
-        reply.return_value(value.get_context().evaluate(f"({json.dumps(json.dumps(answer))})", -1))
+        context = value.get_context()
+
+        def answer(result: dict) -> bool:
+            reply.return_value(context.evaluate(f"({json.dumps(json.dumps(result))})", -1))
+            return False
+
+        def run() -> dict:
+            try:
+                return {"ok": getattr(self.api, name)(**args)}
+            except FileNotFoundError:
+                return {"error": "That note no longer exists."}
+            except Exception as exc:
+                logger.error(f"desktop: {name} failed: {exc}", exc_info=True)
+                return {"error": str(exc)}
+
+        call = json.loads(value.to_string())
+        name, args = call["method"], call.get("args", {})
+        method = None if name.startswith("_") else getattr(Api, name, None)
+        if not callable(method):
+            answer({"error": "Unknown method"})
+        elif getattr(method, "slow", False):
+            threading.Thread(target=lambda: GLib.idle_add(answer, run()), name=name).start()
+        else:
+            answer(run())
         return True
 
     def _on_policy(self, _web, decision, kind) -> bool:
@@ -191,28 +274,74 @@ class Window(Gtk.ApplicationWindow):
         open_external(uri)
         return True
 
+    # Closing. The page saves what was just typed and asks about a running
+    # recording, then calls close(), which lands in leave().
+
     def _on_close(self, *_args) -> bool:
-        """Let the page save what was just typed, then close. The timer covers
-        a page that can't answer; a second close request doesn't wait."""
-        if self._closing:
-            return False
-        self._closing = True
-        self.web.evaluate_javascript("window.omascribeClose && window.omascribeClose()", -1, None, None, None, None)
-        GLib.timeout_add(1500, lambda: (self.destroy(), False)[1])
+        if not self._close_timer:
+            self._close_timer = GLib.timeout_add(1500, self._page_is_stuck)
+            self._run_js("window.omascribeClose()")
         return True
+
+    def close_seen(self) -> None:
+        if self._close_timer:
+            GLib.source_remove(self._close_timer)
+            self._close_timer = 0
+
+    def _page_is_stuck(self) -> bool:
+        self._close_timer = 0
+        logger.warning("desktop: the page didn't answer a close request")
+
+        def finish() -> None:
+            self.controller.stop()
+            GLib.idle_add(self.leave)
+
+        threading.Thread(target=finish).start()
+        return False
+
+    def leave(self) -> None:
+        """Close, or if a note is still being made, finish it out of sight."""
+        if self.controller.is_recording:
+            return
+        if self.controller.is_processing:
+            self._leaving = True
+            self.hide()
+        else:
+            self.destroy()
+
+    def come_back(self) -> None:
+        self._leaving = False
+        self.show_all()
+        self.present()
 
 
 class Application(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
+        self.window: Window | None = None
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, number, self._on_signal)
 
     def do_activate(self) -> None:
-        window = self.get_active_window() or Window(self)
-        window.show_all()
-        window.present()
+        if self.window is None:
+            self.window = Window(self)
+            self.window.connect("destroy", self._on_destroy)
+        self.window.come_back()
+
+    def _on_destroy(self, window: Window) -> None:
+        self.window = None
+        window.controller.shutdown()
+        self.quit()
+
+    def _on_signal(self) -> bool:
+        if self.window is not None:
+            self.window.destroy()
+        self.quit()
+        return False
 
 
 def run() -> None:
+    setup_logging(debug=False)
     GLib.set_prgname(APP_ID)  # the Wayland app id, for window rules and the launcher
     GLib.set_application_name("Omascribe")
     sys.exit(Application().run([sys.argv[0]]))

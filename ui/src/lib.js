@@ -29,6 +29,8 @@ const ICONS = {
   close: "M6 6l12 12M18 6L6 18",
   transcript: "M4 10v4M8 6v12M12 9v6M16 4v16M20 10v4",
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6L19 19M5 19l1.4-1.4M17.6 6.4L19 5",
+  stop: "M7 7h10v10H7z",
+  retry: "M4 12a8 8 0 1 1 2.5 5.8M4 12V7M4 12h5",
   moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z",
 };
 
@@ -42,6 +44,63 @@ export function icon(name) {
   path.setAttribute("d", ICONS[name]);
   svg.append(path);
   return svg;
+}
+
+/** A round button that flips between light and dark. */
+export function themeButton() {
+  const button = h("button.quiet.square", {
+    type: "button",
+    onclick: async () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = await api("set_appearance", { value: next });
+      draw();
+    },
+  });
+  const draw = () => {
+    const dark = document.documentElement.dataset.theme === "dark";
+    const label = dark ? "Switch to light" : "Switch to dark";
+    button.replaceChildren(icon(dark ? "sun" : "moon"));
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  };
+  draw();
+  return button;
+}
+
+const toasts = h("div.toasts", { role: "status" });
+document.body.append(toasts);
+export function toast(message, ms = 6000) {
+  const el = h("div.toast", {}, h("span", {}, message),
+    h("button", { type: "button", "aria-label": "Dismiss", onclick: () => el.remove() }, icon("close")));
+  toasts.append(el);
+  setTimeout(() => el.remove(), ms);
+}
+
+/** A yes/no question. Escape is "no". */
+export function ask(title, text, yes, no) {
+  return new Promise((resolve) => {
+    const dialog = h("dialog", { "aria-label": title, onclose: () => { dialog.remove(); resolve(dialog.returnValue === "yes"); } },
+      h("h2", {}, title), h("p", {}, text),
+      h("div.dialog-buttons", {},
+        h("button.secondary", { type: "button", onclick: () => dialog.close("no") }, no),
+        h("button.primary", { type: "button", onclick: () => dialog.close("yes") }, yes)));
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+/** 3:07 or 1:02:07 */
+export function clock(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  const pad = (n) => String(n).padStart(2, "0");
+  const hours = Math.floor(s / 3600);
+  return `${hours ? `${hours}:${pad(Math.floor(s / 60) % 60)}` : Math.floor(s / 60)}:${pad(s % 60)}`;
+}
+
+/** "Transcribing audio with Whisper base" → "Transcribing audio" */
+export function jobLabel(job) {
+  if (job.state === "running") return (job.stage || "Preparing").split(" with ")[0];
+  return job.state === "failed" ? "Couldn't be processed" : "Processing was interrupted";
 }
 
 const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());

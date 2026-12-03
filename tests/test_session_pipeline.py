@@ -117,3 +117,20 @@ def test_pipeline_failure_leaves_a_retryable_job(pipeline, tmp_path):
         pipeline.process(str(tmp_path / "a.wav"), "T", "n")
     [job] = jobs.list_jobs()
     assert job["state"] == jobs.FAILED and job["title"] == "T" and job["user_notes"] == "n"
+
+
+def test_a_leg_that_speaks_briefly_is_not_silent(tmp_path):
+    import wave
+    from omascribe.recorder import _is_wav_effectively_silent
+
+    def write(name, loud):
+        with wave.open(str(tmp_path / name), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            for second in range(40):
+                w.writeframes((b"\x00\x20" if second in loud else b"\x00\x00") * 8000)
+        return tmp_path / name
+
+    assert not _is_wav_effectively_silent(write("a.wav", {26, 27}))
+    assert _is_wav_effectively_silent(write("b.wav", set()))

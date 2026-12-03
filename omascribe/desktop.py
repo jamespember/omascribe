@@ -163,7 +163,7 @@ def bar_status() -> int:
     return 0
 
 
-def _read_status_payload() -> dict | None:
+def read_status() -> dict | None:
     """Return the live status payload, or None when no app is running."""
     try:
         payload = json.loads(status_path().read_text(encoding="utf-8"))
@@ -184,7 +184,7 @@ def _frontmatter_value(text: str, key: str) -> str:
 
 def panel_data() -> int:
     """Print a JSON blob for the Omarchy control panel: status + recent notes."""
-    payload = _read_status_payload()
+    payload = read_status()
     if payload:
         status = {
             "state": payload.get("state", "ready"),
@@ -234,8 +234,9 @@ def notify_desktop(
     *,
     urgency: str = "normal",
     glyph: str = "󰗠",
+    on_click: str = "omarchy-launch-or-focus-tui omascribe",
 ) -> None:
-    """Send a clickable desktop notification without blocking the TUI."""
+    """Send a clickable desktop notification without blocking the caller."""
     if os.environ.get("MEETING_NOTES_DISABLE_DESKTOP_NOTIFICATIONS") == "1":
         return
 
@@ -250,7 +251,7 @@ def notify_desktop(
             "--glyph",
             glyph,
             "--exec",
-            "omarchy-launch-or-focus-tui omascribe",
+            on_click,
             "Omascribe",
             body,
         ]
