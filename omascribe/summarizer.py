@@ -14,7 +14,6 @@ class MeetingSummary:
     key_points: List[str]
     action_items: List[str]
     decisions: List[str]
-    participants: List[str]
 
 
 class OllamaSummarizer:
@@ -114,10 +113,6 @@ INSTRUCTIONS:
    Format as clear statements of what was decided.
    Write "None identified" only if no decisions were made.
 
-5. PARTICIPANTS
-   Extract all names mentioned in the format "[Speaker]: [text]"
-   List as comma-separated names.
-
 FORMAT YOUR RESPONSE EXACTLY LIKE THIS:
 
 OVERVIEW:
@@ -135,9 +130,6 @@ ACTION ITEMS:
 DECISIONS:
 - [decision 1]
 - [decision 2]
-
-PARTICIPANTS:
-[name1, name2, name3]
 """
     
     def _call_ollama(self, prompt: str) -> str:
@@ -197,6 +189,9 @@ PARTICIPANTS:
                     current_section = 'decisions'
                     current_content = []
                 elif line.startswith('PARTICIPANTS:'):
+                    # Not asked for (names in a transcript aren't who was there),
+                    # but a model may add it. Kept apart so it's dropped instead
+                    # of running into the section before.
                     if current_section:
                         sections[current_section] = '\n'.join(current_content).strip()
                     current_section = 'participants'
@@ -241,19 +236,11 @@ PARTICIPANTS:
             if not decisions or any('none identified' in dec.lower() for dec in decisions):
                 decisions = []
             
-            # Parse participants (comma-separated)
-            participants_text = sections.get('participants', 'Unable to identify')
-            if 'unable to identify' not in participants_text.lower():
-                participants = [p.strip() for p in participants_text.split(',')]
-            else:
-                participants = []
-            
             return MeetingSummary(
                 overview=overview,
                 key_points=key_points,
                 action_items=action_items,
-                decisions=decisions,
-                participants=participants
+                decisions=decisions
             )
             
         except Exception as e:
@@ -262,8 +249,7 @@ PARTICIPANTS:
                 overview=f"AI summary generated but parsing failed: {e}",
                 key_points=['See full AI response above'],
                 action_items=[],
-                decisions=[],
-                participants=[]
+                decisions=[]
             )
 
 # TODO: Clean this up?
@@ -285,4 +271,3 @@ if __name__ == '__main__':
     print(f"Key Points: {result.key_points}")
     print(f"Action Items: {result.action_items}")
     print(f"Decisions: {result.decisions}")
-    print(f"Participants: {result.participants}")

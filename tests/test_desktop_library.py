@@ -18,7 +18,7 @@ def write_meeting(library, title="Planning", user_notes="- my point\n\n## My hea
     maker.ai_provider = "claude-code"
     maker.summarizer = SimpleNamespace(summarize=lambda *a, **k: SimpleNamespace(
         title="", overview="We agreed on **twelve** stores.", key_points=["One"], action_items=[],
-        decisions=[], participants=["You"], discussion="#### Topic\nDetails."))
+        decisions=[], discussion="#### Topic\nDetails."))
     maker.create_note("hello there", "**[00:01] You:** Hello\n\n**[01:02:03]** There", 3120.0,
                       title=title, user_notes=user_notes)
 

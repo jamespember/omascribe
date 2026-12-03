@@ -459,12 +459,6 @@ This meeting covered several topics. Key themes included: {', '.join(summary['ke
             sections.append("- None identified")
         sections.append("")
         
-        # Participants
-        if ai_summary.participants:
-            sections.append("### Participants\n")
-            sections.append(", ".join(ai_summary.participants))
-            sections.append("")
-
         # Topic-by-topic write-up (Claude Code provider)
         discussion = getattr(ai_summary, "discussion", "")
         if discussion:
