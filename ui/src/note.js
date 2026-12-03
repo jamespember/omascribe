@@ -1,5 +1,5 @@
 import { createEditor, keepsEverything, toMarkdown } from "./editor.js";
-import { api, ask, clock, dayLabel, durationLabel, h, icon, jobLabel, themeButton, timeLabel, toast } from "./lib.js";
+import { api, ask, clock, dayLabel, deleteNote, durationLabel, h, icon, jobLabel, themeButton, timeLabel, toast } from "./lib.js";
 import { state } from "./state.js";
 
 const SAVE_DELAY = 400;
@@ -135,31 +135,27 @@ export function notePage(nav, note, { record = false } = {}) {
 
   const actions = h("span.actions");
   function drawActions() {
-    const button = (label, title, text, yes, run) =>
-      h("button.quiet", {
-        type: "button",
-        onclick: async () => {
-          if (!(await ask(title, text, yes, "Cancel"))) return;
+    const button = (label, onclick) => h("button.quiet", { type: "button", onclick }, icon("trash"), label);
+    const busy = note.job?.state === "running" || starting || state.recording?.stopping;
+    actions.replaceChildren();
+    if (!note.id || (draft && busy && !isRecording())) return;
+    if (isRecording()) {
+      if (!state.recording.stopping) {
+        actions.append(button("Discard recording", async () => {
+          if (!(await ask("Discard this recording?", "The audio will be deleted. Your written notes stay.", "Discard", "Cancel"))) return;
           try {
-            await run();
+            await api("discard");
           } catch (error) {
             toast(error.message);
           }
-        },
-      }, icon("trash"), label);
-    const busy = note.job?.state === "running" || starting || state.recording?.stopping;
-    actions.replaceChildren();
-    if (!draft || !note.id || (busy && !isRecording())) return;
-    if (isRecording()) {
-      if (!state.recording.stopping) {
-        actions.append(button("Discard recording", "Discard this recording?", "The audio will be deleted. Your written notes stay.", "Discard", () => api("discard")));
+        }));
       }
     } else {
-      actions.append(button("Delete", "Delete this note?", note.audio ? "The audio file stays in your recordings folder." : "This can't be undone.", "Delete", async () => {
-        if (saving) await saving;
-        clearTimeout(timer);
-        await api("delete_draft", { id: note.id });
+      actions.append(button("Delete", async () => {
+        await save(); // so the copy in the Trash is complete, and no save follows
+        if (!(await deleteNote({ ...note, title: title.value }))) return;
         gone = true;
+        clearTimeout(timer);
         nav.home();
       }));
     }

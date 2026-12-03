@@ -89,6 +89,21 @@ export function ask(title, text, yes, no) {
   });
 }
 
+/** Ask, then move a note to the Trash. True when it's gone. */
+export async function deleteNote(note) {
+  const draft = note.kind === "draft";
+  const what = draft ? "The note goes to the Trash." : "The note and its transcript go to the Trash.";
+  const audio = !draft || note.audio ? " The recording stays in your recordings folder." : "";
+  if (!(await ask(`Delete “${note.title || "Untitled note"}”?`, what + audio, "Delete", "Cancel"))) return false;
+  try {
+    await api("delete", { kind: note.kind, id: note.id });
+    return true;
+  } catch (error) {
+    toast(`The note wasn't deleted. ${error.message}`);
+    return false;
+  }
+}
+
 /** 3:07 or 1:02:07 */
 export function clock(seconds) {
   const s = Math.max(0, Math.floor(seconds));

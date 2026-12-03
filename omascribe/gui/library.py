@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from ..logger import get_logger
 
@@ -222,7 +222,10 @@ class Conflict(Exception):
 
 
 class Library:
-    def __init__(self, notes_dir: Path, transcripts_dir: Path, drafts_dir: Optional[Path] = None):
+    def __init__(self, notes_dir: Path, transcripts_dir: Path, drafts_dir: Optional[Path] = None,
+                 trash: Callable[[Path], None] = Path.unlink):
+        """``trash`` removes a file; the window passes one that can be undone."""
+        self._trash = trash
         self.notes_dir = Path(notes_dir)
         self.transcripts_dir = Path(transcripts_dir)
         self.drafts_dir = Path(drafts_dir) if drafts_dir else data_dir() / "drafts"
@@ -396,6 +399,26 @@ class Library:
         self.finished[note_id] = meeting_id
         self._path("draft", note_id).unlink(missing_ok=True)
 
+    # -- deleting ----------------------------------------------------------
+
     @_exclusive
     def delete_draft(self, note_id: str) -> None:
-        self._path("draft", note_id).unlink(missing_ok=True)
+        self._trash(self._path("draft", note_id))
+
+    @_exclusive
+    def delete_meeting(self, note_id: str) -> None:
+        """Remove a meeting, its transcript and our copy of its original. The
+        recording isn't linked from the note, so it stays."""
+        path = self._path("meeting", note_id)
+        fields, _ = split_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+        self._trash(path)  # if this fails, nothing has been deleted
+        transcript = fields.get("transcript_file", "")
+        extras = [self.originals_dir / f"{note_id}.md"]
+        if transcript and Path(transcript).name == transcript:
+            extras.append(self.transcripts_dir / transcript)
+        for extra in extras:
+            if extra.is_file():
+                try:
+                    self._trash(extra)
+                except Exception as exc:  # noqa: BLE001 - the note itself is gone
+                    logger.warning(f"desktop: could not delete {extra}: {exc}")

@@ -120,6 +120,7 @@ A desktop version that works alongside the terminal app, with the same settings,
 
 - **Recording** belongs to a note. When you stop, your notes and the transcript become a meeting in your notes folder. You can keep typing, or record the next meeting, while that happens. If you close the window, it finishes in the background.
 - **Editing** a saved meeting changes only the part you edited in its Markdown file. The first time, the original is copied to `~/.local/share/omascribe/originals`. If the file was changed elsewhere, such as in Obsidian, Omascribe asks before loading the newer version and never overwrites it. A part with formatting the editor can't keep, such as a table, is shown but can't be edited.
+- **Deleting** a note, from its page or with the `Delete` key in the list, moves it and its transcript to the Trash. The recording stays.
 - **Notes that aren't meetings yet** are kept in `~/.local/share/omascribe/drafts`.
 - **Keys:** `Ctrl+R` record or stop, `Ctrl+N` new note, `Ctrl+T` transcript, `/` search, `Esc` back, `Ctrl+Q` close.
 

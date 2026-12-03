@@ -102,8 +102,11 @@ class Api:
         except Conflict:
             return {"conflict": True}
 
-    def delete_draft(self, id: str) -> None:
-        self._controller.delete_draft(id)
+    def delete(self, kind: str, id: str) -> None:
+        if kind == "draft":
+            self._controller.delete_draft(id)
+        else:
+            self._library.delete_meeting(id)
 
     def recording(self) -> dict | None:
         return self._controller.recording()
@@ -153,6 +156,10 @@ class Api:
         self._window.leave()
 
 
+def move_to_trash(path: Path) -> None:
+    Gio.File.new_for_path(str(path)).trash(None)
+
+
 def open_external(url: str) -> None:
     if urlparse(url).scheme in ("http", "https", "mailto"):
         Gio.AppInfo.launch_default_for_uri(url, None)
@@ -164,7 +171,7 @@ class Window(Gtk.ApplicationWindow):
         self.set_default_size(1080, 780)
         config = load_config()
         self.preferences = Preferences(data_dir() / "window.json")
-        library = Library(resolve_dir(config.notes_dir), resolve_dir(config.transcripts_dir))
+        library = Library(resolve_dir(config.notes_dir), resolve_dir(config.transcripts_dir), trash=move_to_trash)
         self.controller = Controller(library, emit=lambda event: GLib.idle_add(self._send, event))
         self.api = Api(self, self.controller, self.preferences)
 

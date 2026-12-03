@@ -97,6 +97,7 @@ class Controller:
         self._pending = 0
         self._pending_lock = threading.Lock()
         self._worker: Optional[threading.Thread] = None
+        self._status_lock = threading.Lock()
 
     # -- what's going on -------------------------------------------------
 
@@ -446,15 +447,19 @@ class Controller:
         self.emit({"type": "recording", "recording": self.recording()})
 
     def _publish_status(self) -> None:
-        """Tell the bar and panel, without taking over from another window."""
-        try:
-            session = self._session
-            if session is not None:
-                elapsed = session.elapsed
-                write_status("recording", f"{elapsed // 60:02d}:{elapsed % 60:02d}")
-            elif self.is_processing and other_window_state() != "recording":
-                write_status("processing")
-            elif not self.is_processing:
-                clear_status()
-        except OSError as exc:
-            logger.warning(f"desktop: could not update status: {exc}")
+        """Tell the bar and panel, without taking over from another window.
+
+        Locked, so a thread that looked before a change can't write after it.
+        """
+        with self._status_lock:
+            try:
+                session = self._session
+                if session is not None:
+                    elapsed = session.elapsed
+                    write_status("recording", f"{elapsed // 60:02d}:{elapsed % 60:02d}")
+                elif self.is_processing and other_window_state() != "recording":
+                    write_status("processing")
+                elif not self.is_processing:
+                    clear_status()
+            except OSError as exc:
+                logger.warning(f"desktop: could not update status: {exc}")

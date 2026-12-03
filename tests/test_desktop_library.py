@@ -193,3 +193,39 @@ def test_finishing_a_draft_carries_over_late_typing(library):
     library.save_draft(draft, "My title", "third")
     [item] = library.list()
     assert item["title"] == "My title" and only_meeting(library)["mine"] == "third"
+
+
+# -- deleting -------------------------------------------------------------------
+
+def test_deleting_a_meeting_takes_its_transcript_and_original(library):
+    write_meeting(library)
+    write_meeting(library, title="Other")
+    note = next(n for n in library.list() if n["title"] == "Planning")
+    library.save_meeting(note["id"], library.get("meeting", note["id"])["version"], mine="x")
+    library.delete_meeting(note["id"])
+    [left] = library.list()
+    assert left["title"] == "Other" and library.get("meeting", left["id"])["transcript"]
+    assert len(list(library.transcripts_dir.iterdir())) == 1
+    assert list(library.originals_dir.iterdir()) == []
+
+
+def test_nothing_is_deleted_when_the_trash_refuses(library):
+    write_meeting(library)
+
+    def refuse(_path):
+        raise OSError("no trash here")
+
+    library._trash = refuse
+    with pytest.raises(OSError):
+        library.delete_meeting(library.list()[0]["id"])
+    assert only_meeting(library)["transcript"]
+
+
+def test_deleting_never_reaches_outside_the_transcripts_folder(library, tmp_path):
+    write_meeting(library)
+    (tmp_path / "keep.txt").write_text("mine")
+    path = next(library.notes_dir.glob("*.md"))
+    fields, _ = split_frontmatter(path.read_text())
+    path.write_text(path.read_text().replace(fields["transcript_file"], "../keep.txt"))
+    library.delete_meeting(path.stem)
+    assert (tmp_path / "keep.txt").exists() and library.list() == []

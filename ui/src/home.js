@@ -1,8 +1,9 @@
-import { api, clock, dayLabel, durationLabel, h, icon, jobLabel, themeButton, timeLabel, toast } from "./lib.js";
+import { api, clock, dayLabel, deleteNote, durationLabel, h, icon, jobLabel, themeButton, timeLabel, toast } from "./lib.js";
 import { state } from "./state.js";
 
 export function home(nav) {
   const list = h("div.days");
+  let shown = [];
   let latest = 0;
 
   const act = (method, args) => async (event) => {
@@ -48,6 +49,7 @@ export function home(nav) {
       return;
     }
     if (turn !== latest) return; // a newer search has started
+    shown = items;
     const focused = document.activeElement?.dataset?.id;
     const days = new Map();
     for (const item of items) {
@@ -122,6 +124,17 @@ export function home(nav) {
     keys: {
       ArrowDown: () => move(1),
       ArrowUp: () => move(-1),
+      get Delete() {
+        const item = shown.find((i) => i.kind !== "job" && i.id === document.activeElement?.dataset?.id);
+        if (!item || item.recording || item.job?.state === "running") return undefined; // in the search box it's just a key
+        return async () => {
+          const rows = [...list.querySelectorAll("button.row")];
+          const next = rows[rows.indexOf(document.activeElement) + 1] ?? rows.at(-2);
+          if (!(await deleteNote(item))) return;
+          next?.focus();
+          refresh();
+        };
+      },
       Escape: () => { search.value = state.query = ""; refresh(); search.focus(); },
       search: () => search.select(),
       record: startRecording,
