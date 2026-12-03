@@ -49,3 +49,6 @@ logs/
 # OS
 .DS_Store
 Thumbs.db
+
+# Desktop UI sources (the built files in omascribe/gui/web are committed)
+ui/node_modules/

@@ -47,6 +47,8 @@ assemblyai = [
 ]
 # Free, offline live transcript while recording (sherpa-onnx, CPU, no torch).
 live = ["sherpa-onnx>=2.0"]
+# The desktop window. Also needs GTK 3 and WebKitGTK 4.1 from the system.
+desktop = ["PyGObject>=3.48"]
 openai = ["openai>=1.0.0"]
 anthropic = ["anthropic>=0.18.0"]
 openrouter = ["openrouter>=0.1.0"]
@@ -96,6 +98,7 @@ ignore = [
 
 [project.scripts]
 omascribe = "omascribe.app:run"
+omascribe-desktop = "omascribe.gui.window:run"
 omascribe-status = "omascribe.desktop:bar_status"
 omascribe-panel = "omascribe.desktop:panel_data"
 

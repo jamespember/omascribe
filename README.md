@@ -114,6 +114,19 @@ pip install -e ".[live]"           # free local live transcript
 pip install -e ".[all]"            # everything, including Whisper (what setup.sh installs)
 ```
 
+### Desktop window (prototype)
+
+An early desktop version that runs alongside the terminal app. It shows your meetings and their transcripts, and has a page to write notes on. It can't record yet. Meeting notes are only read, never changed; notes you write in the window are saved as drafts in `~/.local/share/omascribe/drafts`.
+
+It needs GTK 3 and WebKitGTK 4.1 (`webkit2gtk-4.1` on Arch):
+
+```bash
+pip install -e ".[desktop]"
+omascribe-desktop
+```
+
+The interface is in `ui/`. After changing it, run `npm ci && npm run build` there and commit the result in `omascribe/gui/web`.
+
 ### Live transcript while recording
 
 ```yaml
