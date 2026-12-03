@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from omascribe.gui.library import Conflict, Library, _cut, edit_note, parse_transcript, snippet, split_frontmatter, split_note
+from omascribe.gui.library import Conflict, Library, _cut, edit_note, parse_transcript, resolve_dir, snippet, split_frontmatter, split_note
 from omascribe.note_maker import NoteMaker
 
 
@@ -229,3 +229,12 @@ def test_deleting_never_reaches_outside_the_transcripts_folder(library, tmp_path
     path.write_text(path.read_text().replace(fields["transcript_file"], "../keep.txt"))
     library.delete_meeting(path.stem)
     assert (tmp_path / "keep.txt").exists() and library.list() == []
+
+
+def test_folders_resolve_to_full_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "work" / "here").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "work")
+    assert resolve_dir("here") == tmp_path / "work" / "here"
+    assert resolve_dir("elsewhere") == tmp_path / "elsewhere"
+    assert resolve_dir("~/x") == tmp_path / "x"

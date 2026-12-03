@@ -50,7 +50,7 @@ def resolve_dir(value: str) -> Path:
     started, which for a desktop app is the home folder."""
     path = Path(value).expanduser()
     if path.is_absolute() or path.exists():
-        return path
+        return path.absolute()
     return Path.home() / path
 
 
