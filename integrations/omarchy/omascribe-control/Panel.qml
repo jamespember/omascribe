@@ -72,7 +72,7 @@ Panel {
   readonly property var visibleSections: (["actions"]).concat(root.recent.length > 0 ? ["recent"] : [])
 
   function sectionCount(section) {
-    if (section === "actions") return 3
+    if (section === "actions") return 4
     if (section === "recent") return Math.min(root.recent.length, root.maxRecent)
     return 0
   }
@@ -95,9 +95,10 @@ Panel {
   function activateCursor() {
     if (!root.cursorActive) return
     if (root.focusSection === "actions") {
-      if (root.selectedIndex === 0) root.launchTui()
-      else if (root.selectedIndex === 1) root.openNotesFolder()
-      else if (root.selectedIndex === 2) root.openSettings()
+      if (root.selectedIndex === 0) root.launchApp()
+      else if (root.selectedIndex === 1) root.launchApp("--record")
+      else if (root.selectedIndex === 2) root.openNotesFolder()
+      else if (root.selectedIndex === 3) root.openSettings()
     } else if (root.focusSection === "recent") {
       var items = root.recent.slice(0, root.maxRecent)
       if (root.selectedIndex >= 0 && root.selectedIndex < items.length) root.openNote(items[root.selectedIndex])
@@ -134,25 +135,29 @@ Panel {
       flick.contentY = Math.max(0, Math.min(maxY, bottom + margin - flick.height))
   }
 
-  function launchTui() {
-    Util.execDetached("omarchy-launch-or-focus-tui omascribe")
+  // The desktop window when it's installed, else the terminal app.
+  function launchApp(args, otherwise) {
+    Util.execDetached("if command -v omascribe-desktop >/dev/null; then "
+      + "exec uwsm-app -- omascribe-desktop " + (args || "")
+      + "; else exec " + (otherwise || "omarchy-launch-or-focus-tui omascribe") + "; fi")
   }
 
   function openNotesFolder() {
     var dir = root.info && root.info.notes_dir ? String(root.info.notes_dir) : ""
-    if (!dir) { root.launchTui(); return }
+    if (!dir) { root.launchApp(); return }
     Util.execDetached("xdg-open " + Util.shellQuote(dir))
   }
 
   function openSettings() {
     var path = root.info && root.info.config_path ? String(root.info.config_path) : ""
-    Util.execDetached("omarchy-launch-editor " + Util.shellQuote(path || "$HOME/.config/omascribe/config.yaml"))
+    if (path) root.launchApp("--settings", "omarchy-launch-editor " + Util.shellQuote(path))
+    else root.launchApp("--settings")
   }
 
   function openNote(note) {
     if (!note) return
     var path = String(note.path || "")
-    if (path) Util.execDetached("omarchy-launch-editor " + Util.shellQuote(path))
+    if (path) root.launchApp("--open " + Util.shellQuote(path), "omarchy-launch-editor " + Util.shellQuote(path))
   }
 
   implicitWidth: button.implicitWidth
@@ -182,7 +187,7 @@ Panel {
     text: root.barText()
     tooltipText: root.barTooltip()
     onPressed: function(b) {
-      if (b === Qt.RightButton) root.launchTui()
+      if (b === Qt.RightButton) root.launchApp()
       else root.toggle()
     }
   }
@@ -293,14 +298,23 @@ Panel {
               width: panelColumn.width
               rowIndex: 0
               glyph: "󰗠"
-              label: "Launch Omascribe"
-              meta: root.state === "recording" ? "open to stop" : "record a meeting"
-              onActivated: root.launchTui()
+              label: "Open Omascribe"
+              meta: ""
+              onActivated: root.launchApp()
             }
 
             ActionRow {
               width: panelColumn.width
               rowIndex: 1
+              glyph: "󰦕"
+              label: root.state === "recording" ? "Go to the recording" : "Record a meeting"
+              meta: root.state === "recording" ? root.duration : ""
+              onActivated: root.launchApp("--record")
+            }
+
+            ActionRow {
+              width: panelColumn.width
+              rowIndex: 2
               glyph: "󰉋"
               label: "Open notes folder"
               meta: root.info && root.info.notes_dir ? String(root.info.notes_dir) : ""
@@ -309,10 +323,10 @@ Panel {
 
             ActionRow {
               width: panelColumn.width
-              rowIndex: 2
+              rowIndex: 3
               glyph: "󰒓"
               label: "Settings"
-              meta: "edit config.yaml"
+              meta: ""
               onActivated: root.openSettings()
             }
           }

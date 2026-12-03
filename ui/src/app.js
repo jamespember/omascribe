@@ -4,6 +4,7 @@ import "./app.css";
 import { home } from "./home.js";
 import { api, ask, h, toast } from "./lib.js";
 import { notePage } from "./note.js";
+import { settingsPage } from "./settings.js";
 import { state } from "./state.js";
 
 const root = document.getElementById("app");
@@ -35,6 +36,8 @@ async function show(build) {
 
 const nav = {
   home: () => show(() => home(nav)),
+  settings: () => show(() => settingsPage(nav)),
+  record: () => (state.recording ? nav.open({ kind: "draft", id: state.recording.id }) : nav.open(null, { record: true })),
   /** Open an item from the list, or a new note when there is none. */
   open: (item, options = {}) =>
     show(async () => {
@@ -64,8 +67,17 @@ window.omascribeEvent = (event) => {
   } else if (event.type === "notice") {
     toast(event.message, 12000);
   }
-  page?.on?.(event);
+  if (event.type === "go") go(event);
+  else page?.on?.(event);
 };
+
+/** Somewhere the bar, the launcher or a command asked for. */
+function go(place) {
+  if (document.querySelector("dialog[open]")) return;
+  if (place.to === "record") nav.record();
+  else if (place.to === "settings") nav.settings();
+  else if (place.to === "note") nav.open({ kind: "meeting", id: place.id });
+}
 
 /** The window was asked to close: save, and never drop a recording silently. */
 let closing = false;
@@ -95,6 +107,7 @@ document.addEventListener("keydown", (event) => {
   const run = (action) => { if (action) { event.preventDefault(); action(); } };
   if (ctrl && event.key === "n") run(() => nav.open(null));
   else if (ctrl && event.key === "r") run(() => page?.keys.record?.());
+  else if (ctrl && event.key === ",") run(nav.settings);
   else if (ctrl && event.key === "t") run(page?.keys.transcript);
   else if (ctrl && (event.key === "q" || event.key === "w")) run(window.omascribeClose);
   else if ((ctrl && (event.key === "k" || event.key === "f")) || (event.key === "/" && !typing)) run(page?.keys.search);
@@ -108,5 +121,7 @@ document.addEventListener("keydown", (event) => {
   } catch (error) {
     toast(error.message);
   }
-  nav.home();
+  await nav.home();
+  const place = await api("ready");
+  if (place) go(place);
 })();

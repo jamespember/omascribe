@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "omascribe.control",
   "name": "Omascribe control",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "James Pember",
   "license": "MIT",
   "description": "Record, transcribe, and summarise meetings from the Omarchy bar: live recording status, quick actions, and recent notes.",

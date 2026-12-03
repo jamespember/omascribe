@@ -14,12 +14,20 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
-install -Dm644 \
-    "$ROOT_DIR/integrations/omarchy/omascribe.desktop" \
-    "$HOME/.local/share/applications/omascribe.desktop"
-
-if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$HOME/.local/share/applications"
+# With the desktop window installed (integrations/desktop/install.sh), it's
+# what SUPER+M, the bar and the launcher open. Otherwise it's the terminal app.
+app_id=org.omascribe.Omascribe
+terminal_binding='o.bind("SUPER + M", "Omascribe", { tui = "omascribe", focus = true })'
+if [[ -x $HOME/.local/bin/omascribe-desktop ]]; then
+    binding="o.bind(\"SUPER + M\", \"Omascribe\", { launch = \"omascribe-desktop\", focus = \"$app_id\" })"
+else
+    binding="$terminal_binding"
+    install -Dm644 \
+        "$ROOT_DIR/integrations/omarchy/omascribe.desktop" \
+        "$HOME/.local/share/applications/omascribe.desktop"
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$HOME/.local/share/applications"
+    fi
 fi
 
 # Install the Omascribe control-panel bar plugin
@@ -40,12 +48,12 @@ mkdir -p "$(dirname "$bindings")"
 touch "$bindings"
 if ! grep -Fq -- '-- omascribe:begin' "$bindings"; then
     cp "$bindings" "$bindings.bak.$(date +%s)"
-    cat >> "$bindings" <<'EOF'
-
--- omascribe:begin
-o.bind("SUPER + M", "Omascribe", { tui = "omascribe", focus = true })
--- omascribe:end
-EOF
+    printf '\n-- omascribe:begin\n%s\n-- omascribe:end\n' "$binding" >> "$bindings"
+elif [[ $binding != "$terminal_binding" ]] && grep -Fxq -- "$terminal_binding" "$bindings"; then
+    # Our own line, unchanged since we wrote it: point it at the window.
+    cp "$bindings" "$bindings.bak.$(date +%s)"
+    updated="$(awk -v old="$terminal_binding" -v new="$binding" '$0 == old { print new; next } { print }' "$bindings")"
+    printf '%s\n' "$updated" > "$bindings"
 fi
 
 shell_config="$HOME/.config/omarchy/shell.json"
@@ -63,14 +71,15 @@ jq '
   | .bar = (.bar // {})
   | .bar.layout = (.bar.layout // {})
   | .bar.layout.right = (.bar.layout.right // [])
-  | .bar.layout.right = (
-      [.bar.layout.right[] | select((if type == "object" then (.id // "") else . end) != "omascribe" and (if type == "object" then (.id // "") else . end) != "omascribe.control")]
-      + [{
-          "id": "omascribe.control",
-          "refreshIntervalSec": 1,
-          "maxRecent": 6
-        }]
-    )
+  | def name: if type == "object" then (.id // "") else . end;
+    .bar.layout.right |= map(select(name != "omascribe"))
+  | if [.bar.layout[]? | arrays | .[] | name] | index("omascribe.control") then .
+    else .bar.layout.right += [{
+        "id": "omascribe.control",
+        "refreshIntervalSec": 1,
+        "maxRecent": 6
+      }]
+    end
 ' "$source_config" > "$tmp"
 
 if [[ ! -f $shell_config ]] || ! cmp -s "$tmp" "$shell_config"; then

@@ -73,12 +73,8 @@ export function home(nav) {
   });
   search.value = state.query;
 
-  const record = h("button.primary", { type: "button", title: "Record a meeting (Ctrl+R)", onclick: () => startRecording() },
+  const record = h("button.primary", { type: "button", title: "Record a meeting (Ctrl+R)", onclick: nav.record },
     h("span.dot"), "Record");
-  const startRecording = () => {
-    if (state.recording) nav.open({ kind: "draft", id: state.recording.id });
-    else nav.open(null, { record: true });
-  };
 
   const scroller = h("main.scroll", {},
     h("div.home", {},
@@ -92,7 +88,7 @@ export function home(nav) {
   // While recording, a bar that leads back to the note.
   const time = h("span.clock");
   const dock = h("div.dock", {},
-    h("button.pill", { type: "button", onclick: () => startRecording() }, h("span.dot.live"), time, "Back to your note"));
+    h("button.pill", { type: "button", onclick: nav.record }, h("span.dot.live"), time, "Back to your note"));
   const drawDock = () => {
     dock.hidden = !state.recording;
     record.hidden = Boolean(state.recording);
@@ -109,7 +105,8 @@ export function home(nav) {
   };
 
   return {
-    el: h("div.page", {}, h("header.bar", {}, h("span.name", {}, "Omascribe"), themeButton()), scroller, dock),
+    el: h("div.page", {}, h("header.bar", {}, h("span.name", {}, "Omascribe"), h("span.bar-end", {},
+      h("button.quiet.square", { type: "button", title: "Settings (Ctrl+,)", "aria-label": "Settings", onclick: nav.settings }, icon("settings")), themeButton())), scroller, dock),
     async ready() {
       await refresh();
       scroller.scrollTop = state.homeScroll;
@@ -137,7 +134,7 @@ export function home(nav) {
       },
       Escape: () => { search.value = state.query = ""; refresh(); search.focus(); },
       search: () => search.select(),
-      record: startRecording,
+      record: nav.record,
     },
   };
 }

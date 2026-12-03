@@ -93,6 +93,8 @@ ln -sfn "$VENV_DIR/bin/omascribe" "$HOME/.local/bin/omascribe"
 ln -sfn "$VENV_DIR/bin/omascribe-status" "$HOME/.local/bin/omascribe-status"
 ln -sfn "$VENV_DIR/bin/omascribe-panel" "$HOME/.local/bin/omascribe-panel"
 
+"$ROOT_DIR/integrations/desktop/install.sh"
+
 if command -v omarchy >/dev/null 2>&1 && [[ $(omarchy version) == 4.* ]]; then
     "$ROOT_DIR/integrations/omarchy/install.sh"
 fi
@@ -195,9 +197,14 @@ echo "  Setup Complete!"
 echo "======================================"
 echo ""
 echo "To run the application:"
-echo "   $HOME/.local/bin/omascribe"
+if [ -x "$HOME/.local/bin/omascribe-desktop" ]; then
+    echo "   Open Omascribe from your app launcher, or run omascribe-desktop"
+    echo "   In a terminal: omascribe"
+else
+    echo "   $HOME/.local/bin/omascribe"
+fi
 echo ""
-echo "Keyboard shortcuts:"
+echo "Keyboard shortcuts in the terminal app:"
 echo "   r - Start recording"
 echo "   s - Stop recording"
 echo "   , - Open settings"

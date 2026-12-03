@@ -25,7 +25,7 @@ cd omascribe
 
 On Omarchy Quattro this adds:
 
-- `SUPER + M` — launch or focus
+- `SUPER + M` — launch or focus the desktop window (the terminal app where the window can't run)
 - Apps menu entry
 - **Omascribe control panel** — bar widget with live recording status, quick actions, and recent meetings
 - Desktop notifications for recording events
@@ -116,20 +116,16 @@ pip install -e ".[all]"            # everything, including Whisper (what setup.s
 
 ### Desktop window
 
-A desktop version that works alongside the terminal app, with the same settings, notes and recordings folders. You can record a meeting while writing notes on its page, follow the live transcript in a side panel, and go back to edit any saved meeting. Settings are still changed in the terminal app.
+A desktop version that works alongside the terminal app, with the same settings, notes and recordings folders. You can record a meeting while writing notes on its page, follow the live transcript in a side panel, and go back to edit any saved meeting.
 
 - **Recording** belongs to a note. When you stop, your notes and the transcript become a meeting in your notes folder. You can keep typing, or record the next meeting, while that happens. If you close the window, it finishes in the background.
 - **Editing** a saved meeting changes only the part you edited in its Markdown file. The first time, the original is copied to `~/.local/share/omascribe/originals`. If the file was changed elsewhere, such as in Obsidian, Omascribe asks before loading the newer version and never overwrites it. A part with formatting the editor can't keep, such as a table, is shown but can't be edited.
 - **Deleting** a note, from its page or with the `Delete` key in the list, moves it and its transcript to the Trash. The recording stays.
 - **Notes that aren't meetings yet** are kept in `~/.local/share/omascribe/drafts`.
-- **Keys:** `Ctrl+R` record or stop, `Ctrl+N` new note, `Ctrl+T` transcript, `/` search, `Esc` back, `Ctrl+Q` close.
+- **Keys:** `Ctrl+R` record or stop, `Ctrl+N` new note, `Ctrl+T` transcript, `/` search, `Ctrl+,` settings, `Esc` back, `Ctrl+Q` close.
+- **From scripts and key bindings:** `omascribe-desktop --record`, `--settings` or `--open NOTE.md`. If the window is already open, it goes there.
 
-It needs GTK 3 and WebKitGTK 4.1 (`webkit2gtk-4.1` on Arch):
-
-```bash
-pip install -e ".[desktop]"
-omascribe-desktop
-```
+`./setup.sh` installs it and adds it to your app launcher. It needs GTK 3 and WebKitGTK 4.1 (`webkit2gtk-4.1` on Arch). If you add those later, run `integrations/desktop/install.sh`, then `integrations/omarchy/install.sh` on Omarchy.
 
 The interface is in `ui/`. After changing it, run `npm ci && npm run build` there and commit the result in `omascribe/gui/web`.
 

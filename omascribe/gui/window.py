@@ -7,9 +7,13 @@ network access (see the CSP in index.html), and links open in the browser.
 
 from __future__ import annotations
 
+import argparse
 import json
 import mimetypes
+import os
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -30,6 +34,7 @@ except (ImportError, ValueError) as exc:
 
 from ..config import load_config
 from ..logger import get_logger, setup_logging
+from . import settings
 from .controller import Controller
 from .library import Conflict, Library, data_dir, resolve_dir
 
@@ -139,6 +144,22 @@ class Api:
     def dismiss(self, id: str) -> None:
         self._controller.dismiss(id)
 
+    def ready(self) -> dict | None:
+        """The page is up. Returns where to go first, if somewhere special."""
+        return self._window.page_ready()
+
+    @slow
+    def settings(self) -> dict:
+        return settings.describe()
+
+    @slow
+    def change_settings(self, changes: dict) -> dict:
+        return self._controller.change_settings(changes)
+
+    def choose_folder(self, key: str, label: str) -> None:
+        """Opens the system's folder dialog; a "settings" event follows a choice."""
+        self._window.choose_folder(key, label)
+
     def set_appearance(self, value: str) -> str:
         if value not in APPEARANCES:
             raise ValueError("Unknown appearance")
@@ -199,12 +220,49 @@ class Window(Gtk.ApplicationWindow):
         self.web.connect("decide-policy", self._on_policy)
         self.web.connect("context-menu", lambda *_: "--dev" not in sys.argv)
         self.connect("delete-event", self._on_close)
-        self.web.connect("web-process-terminated", lambda web, _reason: web.load_uri(HOME_URI))
+        self.web.connect("web-process-terminated", self._on_crash)
         self._close_timer = 0
         self._leaving = False
+        self._page_ready = False
+        self._first_place: dict | None = None
+        self._dialog = None
         GLib.timeout_add(500, self._tick)
         self.add(self.web)
         self.web.load_uri(HOME_URI)
+
+    def go(self, place: dict) -> None:
+        """Show a place: now, or as soon as the page is up."""
+        if self._page_ready:
+            self._send({"type": "go", **place})
+        else:
+            self._first_place = place
+
+    def page_ready(self) -> dict | None:
+        self._page_ready = True
+        place, self._first_place = self._first_place, None
+        return place
+
+    def choose_folder(self, key: str, label: str) -> None:
+        if key not in settings.FOLDERS:
+            raise ValueError("Not a folder setting")
+        dialog = Gtk.FileChooserNative.new(f"{label} folder", self, Gtk.FileChooserAction.SELECT_FOLDER, "Choose", "Cancel")
+        current = resolve_dir(getattr(load_config(), key))
+        if current.is_dir():
+            dialog.set_current_folder(str(current))
+
+        def chosen(_dialog, response) -> None:
+            self._dialog = None
+            if response != Gtk.ResponseType.ACCEPT:
+                return
+            try:
+                page = self.controller.change_settings({key: dialog.get_filename()})
+                self._send({"type": "settings", "page": page})
+            except Exception as exc:
+                self._send({"type": "notice", "message": str(exc)})
+
+        dialog.connect("response", chosen)
+        self._dialog = dialog  # it vanishes if nothing holds it
+        dialog.show()
 
     def apply_appearance(self, value: str) -> str:
         theme = value if value != "system" else ("dark" if system_is_dark() else "light")
@@ -223,6 +281,11 @@ class Window(Gtk.ApplicationWindow):
         mime = "font/woff2" if path.suffix == ".woff2" else mimetypes.guess_type(path.name)[0]
         stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
         request.finish(stream, len(data), mime or "application/octet-stream")
+
+    def _on_crash(self, web, _reason) -> None:
+        """The page's process died. The recording isn't in it, so just reload."""
+        self._page_ready = False
+        web.load_uri(HOME_URI)
 
     def _tick(self) -> bool:
         try:
@@ -320,11 +383,15 @@ class Window(Gtk.ApplicationWindow):
         self._leaving = False
         self.show_all()
         self.present()
+        # Hyprland doesn't let a window raise itself, so ask Omarchy to.
+        focus = shutil.which("omarchy-launch-or-focus")
+        if focus and self.get_mapped() and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            subprocess.Popen([focus, APP_ID, "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 class Application(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.window: Window | None = None
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             GLib.unix_signal_add(GLib.PRIORITY_HIGH, number, self._on_signal)
@@ -334,6 +401,18 @@ class Application(Gtk.Application):
             self.window = Window(self)
             self.window.connect("destroy", self._on_destroy)
         self.window.come_back()
+
+    def do_command_line(self, command_line) -> int:
+        """Runs in the first instance, also for commands given to later ones."""
+        args = parse_args(command_line.get_arguments()[1:])
+        self.activate()
+        if args.record:
+            self.window.go({"to": "record"})
+        elif args.settings:
+            self.window.go({"to": "settings"})
+        elif args.open:
+            self.window.go({"to": "note", "id": Path(args.open).stem})
+        return 0
 
     def _on_destroy(self, window: Window) -> None:
         self.window = None
@@ -347,11 +426,24 @@ class Application(Gtk.Application):
         return False
 
 
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="omascribe-desktop", description="The Omascribe window. If it's already open, it comes to the front.")
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--record", action="store_true", help="start recording a meeting (or show the one being recorded)")
+    where.add_argument("--settings", action="store_true", help="show the settings")
+    where.add_argument("--open", metavar="NOTE", help="show a meeting, given its Markdown file")
+    parser.add_argument("--dev", action="store_true", help=argparse.SUPPRESS)
+    return parser.parse_args(argv)
+
+
 def run() -> None:
+    parse_args(sys.argv[1:])  # complain about mistakes here, not in the running instance
     setup_logging(debug=False)
     GLib.set_prgname(APP_ID)  # the Wayland app id, for window rules and the launcher
     GLib.set_application_name("Omascribe")
-    sys.exit(Application().run([sys.argv[0]]))
+    Gtk.Window.set_default_icon_name(APP_ID)
+    sys.exit(Application().run(sys.argv))
 
 
 if __name__ == "__main__":

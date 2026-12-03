@@ -23,14 +23,15 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .. import jobs
-from ..config import AppConfig, load_config, save_config, validate_config
+from ..config import AppConfig, load_config, validate_config
 from ..desktop import clear_status, notify_desktop, read_status, write_status
 from ..live_transcriber import prefetch_model
 from ..logger import get_logger
 from ..pipeline import Pipeline
 from ..session import RecordingSession, build_recorder
 from ..transcriber import format_timestamp
-from .library import Library, resolve_dir
+from . import settings
+from .library import Library
 
 logger = get_logger(__name__)
 
@@ -41,13 +42,7 @@ ROUTING_INTERVAL = 4.0
 def window_config() -> AppConfig:
     """The saved settings, with folders made absolute. If the AI settings are
     broken, record without a summary rather than not at all."""
-    config = load_config()
-    config = replace(
-        config,
-        notes_dir=str(resolve_dir(config.notes_dir)),
-        transcripts_dir=str(resolve_dir(config.transcripts_dir)),
-        recordings_dir=str(resolve_dir(config.recordings_dir)),
-    )
+    config = settings.resolved(load_config())
     valid, error = validate_config(config)
     if valid:
         return config
@@ -245,17 +240,34 @@ class Controller:
 
     def enable_live(self) -> None:
         """Turn on the live transcript in the settings, and for this recording."""
-        config = load_config()
-        config.live_transcription = True
-        save_config(config)
+        if "pending" in settings.change({"live_transcription": True}):
+            raise RuntimeError("The live transcript needs an AssemblyAI key. Add it in Settings.")
         with self._commands:
             session = self._session
             if session is not None and not self._stopping:
                 session.config.live_transcription = True
                 session.start_live()
         if session is None:
-            prefetch_model(config)
+            prefetch_model(load_config())
         self._emit_recording()
+
+    def change_settings(self, changes: dict) -> dict:
+        """Save settings. A running recording keeps the ones it started with."""
+        moving = set(changes) & set(settings.FOLDERS)
+        if moving and (self.is_recording or self.is_processing):
+            raise RuntimeError("Folders can't change while a meeting is being recorded or processed.")
+        page = settings.change(changes)
+        if "pending" not in page:
+            config = load_config()
+            prefetch_model(config)
+            if moving:
+                self._follow_folders(settings.resolved(config))
+                self.emit({"type": "jobs"})
+        return page
+
+    def _follow_folders(self, config: AppConfig) -> None:
+        self.library.notes_dir = Path(config.notes_dir)
+        self.library.transcripts_dir = Path(config.transcripts_dir)
 
     def tick(self) -> None:
         """Twice a second, from the window's thread."""
@@ -407,6 +419,7 @@ class Controller:
         self._publish_status()
         try:
             config = self._get_config()
+            self._follow_folders(config)  # the terminal app may have moved them
             if self._pipeline is None or self._pipeline.config != config:
                 self._pipeline = self._make_pipeline(config)  # else keep the loaded Whisper model
         except Exception as exc:

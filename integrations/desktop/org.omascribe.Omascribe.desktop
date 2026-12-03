@@ -1,0 +1,23 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Omascribe
+GenericName=Meeting Notes
+Comment=Record, transcribe, and summarize meetings
+Exec=omascribe-desktop
+TryExec=omascribe-desktop
+Terminal=false
+Icon=org.omascribe.Omascribe
+Categories=Office;
+Keywords=meeting;recording;transcription;notes;
+StartupNotify=true
+StartupWMClass=org.omascribe.Omascribe
+Actions=record;settings;
+
+[Desktop Action record]
+Name=Record a Meeting
+Exec=omascribe-desktop --record
+
+[Desktop Action settings]
+Name=Settings
+Exec=omascribe-desktop --settings

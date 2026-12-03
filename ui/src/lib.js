@@ -31,6 +31,7 @@ const ICONS = {
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6L19 19M5 19l1.4-1.4M17.6 6.4L19 5",
   stop: "M7 7h10v10H7z",
   retry: "M4 12a8 8 0 1 1 2.5 5.8M4 12V7M4 12h5",
+  settings: "M4 7h10M18 7h2M4 17h2M10 17h10M16 4.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4zM8 14.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z",
   moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z",
 };
 
@@ -46,13 +47,18 @@ export function icon(name) {
   return svg;
 }
 
+/** "system", "light" or "dark" */
+export async function setAppearance(value) {
+  document.documentElement.dataset.theme = await api("set_appearance", { value });
+  window.__BOOT__.appearance = value;
+}
+
 /** A round button that flips between light and dark. */
 export function themeButton() {
   const button = h("button.quiet.square", {
     type: "button",
     onclick: async () => {
-      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-      document.documentElement.dataset.theme = await api("set_appearance", { value: next });
+      await setAppearance(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
       draw();
     },
   });
