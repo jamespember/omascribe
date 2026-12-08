@@ -237,11 +237,18 @@ export function notePage(nav, note, { record = false } = {}) {
       }
       parts.push(h("div.pill.recorder", {}, h("span.dot.live"), time, meter, transcriptButton(),
         h("button.stop", { type: "button", title: "Stop recording (Ctrl+R)", onclick: stop }, icon("stop"), "Stop")));
+    } else if (draft && note.audio && state.recording) {
+      parts.push(h("div.pill", { role: "status" }, note.job?.state === "running" && h("span.spinner"),
+        note.job ? `${jobLabel(note.job)}${note.job.state === "running" ? "…" : "."}` : "This recording isn't a note yet."));
+      parts.push(h("button.pill", { type: "button", onclick: () => nav.open({ kind: "draft", id: state.recording.id }) },
+        h("span.dot.live"), "Recording another note"));
     } else if (draft && note.job?.state === "running") {
-      parts.push(h("div.pill", { role: "status" }, h("span.spinner"), `${jobLabel(note.job)}…`, note.transcript.length > 0 && transcriptButton()));
+      parts.push(h("div.pill", { role: "status" }, h("span.spinner"), `${jobLabel(note.job)}…`, note.transcript.length > 0 && transcriptButton()),
+        recordNextButton());
     } else if (draft && note.audio) {
       parts.push(h("div.pill", {}, note.job ? `${jobLabel(note.job)}.` : "This recording isn't a note yet.",
-        h("button.secondary", { type: "button", title: note.job?.error || "", onclick: retry }, icon("retry"), note.job ? "Try again" : "Make the note")));
+        h("button.secondary", { type: "button", title: note.job?.error || "", onclick: retry }, icon("retry"), note.job ? "Try again" : "Make the note")),
+        recordNextButton());
     } else if (draft && state.recording) {
       parts.push(h("button.pill", { type: "button", onclick: () => nav.open({ kind: "draft", id: state.recording.id }) },
         h("span.dot.live"), "Recording another note"));
@@ -252,6 +259,11 @@ export function notePage(nav, note, { record = false } = {}) {
     }
     dock.replaceChildren(...parts);
   }
+
+  /** This note is being made in the background; the next meeting needn't wait. */
+  const recordNextButton = () =>
+    h("button.pill", { type: "button", title: "Record the next meeting in a new note (Ctrl+R)", onclick: () => nav.record() },
+      h("span.dot"), "Record next meeting");
 
   async function start() {
     if (starting || state.recording || note.audio) return;
@@ -356,7 +368,8 @@ export function notePage(nav, note, { record = false } = {}) {
     keys: {
       Escape: () => (isOpen() ? toggleTranscript(false) : nav.home()),
       transcript: () => toggleTranscript(),
-      record: () => { if (isRecording()) stop(); else if (draft) start(); },
+      // Ctrl+R records here when this note can be recorded, else in a new note.
+      record: () => { if (isRecording()) stop(); else if (draft && !note.audio && !state.recording) start(); else nav.record(); },
     },
   };
 }

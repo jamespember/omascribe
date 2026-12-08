@@ -20,6 +20,7 @@ from ..ai_summarizer import (
     AnthropicSummarizer, AssemblyAISummarizer, ClaudeCodeSummarizer, CopilotSummarizer, DeepInfraSummarizer,
     OpenAISummarizer, OpenRouterSummarizer,
 )
+from .. import calendars, watcher
 from ..config import AppConfig, get_config_path, load_config, save_config, validate_config
 from ..live_transcriber import LOCAL_MODELS, model_installed
 from ..ollama_utils import check_ollama_installed, get_installed_models
@@ -37,7 +38,9 @@ KEYS = {
 EDITABLE = {
     "recording_mode", "mic_device", "system_device", "auto_stop_minutes", "live_transcription", "live_engine",
     "live_local_model", "transcriber", "whisper_model", "whisper_device", "ai_provider", "ai_model", *FOLDERS, *KEYS,
+    "camera_prompt", "calendar_remind_minutes", "calendar_add", "calendar_remove",
 }
+WATCHED = {"camera_prompt", "calendar_urls", "calendar_remind_minutes"}
 
 # provider: (label, summarizer, Python package it needs)
 PROVIDERS = {
@@ -109,6 +112,7 @@ def change(changes: dict) -> dict:
         raise ValueError(f"Not a setting: {', '.join(sorted(unknown))}")
     before = load_for_editing()
     changes = {k: v.strip() if isinstance(v, str) else v for k, v in changes.items()}
+    changes = _calendar_changes(before, changes)
     after = replace(before, **changes)
 
     if "ai_provider" in changes and after.ai_provider != before.ai_provider and "ai_model" not in changes:
@@ -131,7 +135,38 @@ def change(changes: dict) -> dict:
         raise ValueError((error or "That can't be saved.").splitlines()[0])
     if after != before:
         save_config(after)
-    return describe(after)
+    problem = None
+    if any(getattr(after, key) != getattr(before, key) for key in WATCHED):
+        problem = watcher.sync_service(after)
+    return describe(after, watcher_problem=problem)
+
+
+def _calendar_changes(config: AppConfig, changes: dict) -> dict:
+    """Adding and removing a calendar become a new list of addresses. A new one
+    is read straight away, so a wrong address is caught here."""
+    changes = dict(changes)
+    urls = list(config.calendar_urls)
+    if "calendar_remove" in changes:
+        index = changes.pop("calendar_remove")
+        if not isinstance(index, int) or not 0 <= index < len(urls):
+            raise ValueError("That calendar was already removed.")
+        del urls[index]
+        changes["calendar_urls"] = urls
+    if "calendar_add" in changes:
+        url = str(changes.pop("calendar_add")).strip()
+        if not calendars.valid_url(url):
+            raise ValueError("That isn't a calendar address. It starts with https:// or webcal:// and usually ends in .ics.")
+        if url in urls:
+            raise ValueError("That calendar is already added.")
+        try:
+            calendars.check(url)
+        except ImportError as exc:
+            raise ValueError("Calendars need the Python packages icalendar and recurring-ical-events. "
+                             "Run integrations/desktop/install.sh to add them.") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"That calendar couldn't be read. {exc}") from exc
+        changes["calendar_urls"] = [*urls, url]
+    return changes
 
 
 # -- what the page shows ----------------------------------------------------
@@ -177,7 +212,39 @@ def _provider_options(config: AppConfig) -> list[tuple]:
     return options
 
 
-def describe(config: Optional[AppConfig] = None, required: Optional[list[str]] = None) -> dict:
+def _watcher_hint(config: AppConfig) -> str:
+    if not watcher.wanted(config):
+        return ""
+    if not watcher.service_installed():
+        return "The background watcher isn't installed. Run integrations/desktop/install.sh to add it."
+    return ""
+
+
+def _meetings(config: AppConfig, problem: Optional[str]) -> list[dict]:
+    fields = [{
+        "type": "toggle", "key": "camera_prompt", "label": "Ask to record when your camera turns on",
+        "value": config.camera_prompt,
+        "hint": "A notification with a Record button. Omascribe never records by itself.",
+    }]
+    fields.append({
+        "type": "calendars", "key": "calendar_add", "label": "Calendars",
+        "calendars": [{"index": i, "label": calendars.describe_url(url)} for i, url in enumerate(config.calendar_urls)],
+        "hint": "Paste a calendar's secret address in iCal format. In Google Calendar it's under Settings, "
+                "your calendar, Integrate calendar. In Outlook, under Settings, Calendar, Shared calendars, "
+                "Publish a calendar. Your meetings then show on the home page.",
+    })
+    if config.calendar_urls:
+        fields.append(_select("calendar_remind_minutes", "Ask to record a calendar meeting", config.calendar_remind_minutes, [
+            (-1, "Never"), (0, "When it starts"), (1, "A minute before"), (2, "2 minutes before"),
+            (5, "5 minutes before")]))
+    hint = problem or _watcher_hint(config)
+    if hint:
+        fields[0]["hint"] = hint
+    return fields
+
+
+def describe(config: Optional[AppConfig] = None, required: Optional[list[str]] = None,
+             watcher_problem: Optional[str] = None) -> dict:
     config = config or load_for_editing()
     required = required or []
     shown_keys: set[str] = set()
@@ -245,6 +312,7 @@ def describe(config: Optional[AppConfig] = None, required: Optional[list[str]] =
     ]
     return {"sections": [
         {"title": "Recording", "fields": recording},
+        {"title": "Meetings", "fields": _meetings(config, watcher_problem)},
         {"title": "Live transcript", "fields": live},
         {"title": "Transcript", "fields": transcription},
         {"title": "Summary", "fields": summaries},

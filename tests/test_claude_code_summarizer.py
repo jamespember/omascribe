@@ -106,8 +106,8 @@ def test_wired_into_config_and_note_maker(tmp_path, monkeypatch):
     assert "q3-inventory-sync" in note_path
 
     # A title typed during recording wins over the suggested one.
-    note_path, _, _ = maker.create_note("hi", "hi", 5.0, title="Trader Meeting")
-    assert 'title: "Trader Meeting"' in open(note_path).read()
+    note_path, _, _ = maker.create_note("hi", "hi", 5.0, title="Team Meeting")
+    assert 'title: "Team Meeting"' in open(note_path).read()
 
 
 def test_no_prompt_asks_who_was_there():

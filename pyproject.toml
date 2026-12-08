@@ -49,6 +49,8 @@ assemblyai = [
 live = ["sherpa-onnx>=2.0"]
 # The desktop window. Also needs GTK 3 and WebKitGTK 4.1 from the system.
 desktop = ["PyGObject>=3.48"]
+# Meetings from your calendars' iCal addresses, for reminders to record.
+calendar = ["icalendar>=6.0", "recurring-ical-events>=3.0"]
 openai = ["openai>=1.0.0"]
 anthropic = ["anthropic>=0.18.0"]
 openrouter = ["openrouter>=0.1.0"]
@@ -63,6 +65,8 @@ all = [
     "requests>=2.31",
     "websocket-client>=1.6",
     "sherpa-onnx>=2.0",
+    "icalendar>=6.0",
+    "recurring-ical-events>=3.0",
     "openai>=1.0.0",
     "anthropic>=0.18.0",
     "openrouter>=0.1.0",
@@ -101,6 +105,7 @@ omascribe = "omascribe.app:run"
 omascribe-desktop = "omascribe.gui.window:run"
 omascribe-status = "omascribe.desktop:bar_status"
 omascribe-panel = "omascribe.desktop:panel_data"
+omascribe-watch = "omascribe.watcher:run"
 
 [project.urls]
 Homepage = "https://github.com/jamespember/omascribe"

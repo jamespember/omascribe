@@ -87,11 +87,22 @@ Click **Record**, write what matters while people talk, and click **Stop**. Your
 | `Esc` | Back |
 | `Ctrl+Q` | Close |
 
-- **You don't have to wait.** While a meeting is being written up, you can keep typing in it or record the next one. If you close the window, it finishes in the background.
+- **You don't have to wait.** While a meeting is being written up, you can keep typing in it or click **Record next meeting** (or press `Ctrl+R`). Meetings are processed one after another. If you close the window, it finishes in the background. The terminal app queues them the same way.
 - **Saved meetings can be edited.** Only the part you edit changes in the Markdown file, and the first edit keeps a copy of the original in `~/.local/share/omascribe/originals`. If the file was changed elsewhere, such as in Obsidian, Omascribe won't overwrite it. Parts with formatting the editor can't keep, such as tables, are shown but can't be edited.
 - **Deleted meetings go to the Trash**, with their transcript. The recording stays in your recordings folder.
 - **Notes that aren't meetings yet** are in `~/.local/share/omascribe/drafts`.
 - **For scripts and key bindings:** `omascribe-desktop --record`, `--settings` or `--open NOTE.md`. If the window is already open, it goes there.
+
+## Reminders to record
+
+Omascribe can offer to record when a meeting seems to begin. Turn these on in **Settings → Meetings**:
+
+- **Ask to record when your camera turns on.** Video calls turn the camera on, so this catches meetings that aren't in a calendar.
+- **Calendars.** Paste a calendar's secret address in iCal format (`.ics`). In Google Calendar it's under *Settings → your calendar → Integrate calendar*; in Outlook, under *Settings → Calendar → Shared calendars → Publish a calendar*. Today's meetings then show on the home page, with **Record** and **Join** buttons, and Omascribe offers to record each one a minute before it starts (you can change when). The note is named after the meeting.
+
+Each offer is a notification with a **Record** button. Omascribe never records by itself, and stays quiet while it's already recording. A small background service, `omascribe-watch`, does the watching. It runs only while one of these is on, and `integrations/desktop/install.sh` installs it.
+
+The calendar address lets anyone who has it read your calendar, so it's kept only in your settings file. Omascribe reads it every 10 minutes and sends nothing else anywhere.
 
 ## The terminal app
 

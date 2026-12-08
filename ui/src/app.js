@@ -37,11 +37,13 @@ async function show(build) {
 const nav = {
   home: () => show(() => home(nav)),
   settings: () => show(() => settingsPage(nav)),
-  record: () => (state.recording ? nav.open({ kind: "draft", id: state.recording.id }) : nav.open(null, { record: true })),
+  /** Show the recording, or start one in a new note (titled after a calendar event, say). */
+  record: ({ title = "" } = {}) =>
+    (state.recording ? nav.open({ kind: "draft", id: state.recording.id }) : nav.open(null, { record: true, title })),
   /** Open an item from the list, or a new note when there is none. */
   open: (item, options = {}) =>
     show(async () => {
-      let note = { id: null, kind: "draft", title: "", when: new Date().toISOString(), mine: "", ai: "", audio: "", job: null, transcript: [], duration: 0, tags: [] };
+      let note = { id: null, kind: "draft", title: options.title ?? "", when: new Date().toISOString(), mine: "", ai: "", audio: "", job: null, transcript: [], duration: 0, tags: [] };
       if (item) {
         try {
           note = await api("get", { kind: item.kind, id: item.id });
@@ -74,7 +76,7 @@ window.omascribeEvent = (event) => {
 /** Somewhere the bar, the launcher or a command asked for. */
 function go(place) {
   if (document.querySelector("dialog[open]")) return;
-  if (place.to === "record") nav.record();
+  if (place.to === "record") nav.record({ title: place.title });
   else if (place.to === "settings") nav.settings();
   else if (place.to === "note") nav.open({ kind: "meeting", id: place.id });
 }

@@ -38,6 +38,22 @@ export function settingsPage(nav) {
       return h("form.with-button", { onsubmit: (event) => { event.preventDefault(); if (input.value.trim()) change({ [field.key]: input.value }); } },
         input, h("button.secondary", { type: "submit" }, "Save key"));
     }
+    if (field.type === "calendars") {
+      const input = h("input.text", { id, type: "url", autocomplete: "off", spellcheck: "false", "aria-describedby": described,
+        placeholder: "https://… .ics" });
+      return h("div.calendars", {},
+        ...field.calendars.map((calendar) => h("span.with-button", {}, h("span.path", {}, calendar.label),
+          h("button.secondary", { type: "button", "aria-label": `Remove ${calendar.label}`, onclick: () => change({ calendar_remove: calendar.index }) }, "Remove"))),
+        h("form.with-button", { onsubmit: async (event) => {
+          event.preventDefault();
+          if (!input.value.trim()) return;
+          const button = event.currentTarget.querySelector("button");
+          button.disabled = true;
+          status.textContent = "Reading the calendar…";
+          await change({ calendar_add: input.value });
+          button.disabled = false;
+        } }, input, h("button.secondary", { type: "submit" }, "Add")));
+    }
     return h("span.with-button", {}, h("span.path", { id, title: field.value }, field.value),
       h("button.secondary", {
         type: "button", "aria-label": `Change the ${field.label.toLowerCase()} folder`,

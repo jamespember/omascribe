@@ -67,13 +67,42 @@ export function home(nav) {
     if (focused) list.querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
   }
 
+  // Today's meetings from the calendars in the settings.
+  const coming = h("section.coming", { hidden: true });
+  let events = [];
+  async function loadCalendar() {
+    try {
+      events = (await api("calendar")).events;
+    } catch {
+      events = [];
+    }
+    drawCalendar();
+  }
+  function drawCalendar() {
+    const now = Date.now();
+    const shown = events.filter((event) => new Date(event.end) > now);
+    coming.hidden = !shown.length || Boolean(state.query.trim());
+    const soon = (event) => new Date(event.start) - now <= 10 * 60e3;
+    coming.replaceChildren(h("h2", {}, "Coming up today"), ...shown.map((event) => {
+      const started = new Date(event.start) <= now;
+      return h("div.row.row-event", {},
+        h("span.row-main", {}, h("span.row-title", {}, event.title),
+          h("span.row-snippet", {}, `${timeLabel(event.start)} – ${timeLabel(event.end)}`)),
+        h("span.row-buttons", {},
+          started && h("span.recording-text", {}, "Now"),
+          event.link && h("button.quiet", { type: "button", title: event.link, onclick: () => api("open_link", { url: event.link }) }, "Join"),
+          soon(event) && !state.recording && h("button.secondary", { type: "button", title: "Record this meeting in a new note",
+            onclick: () => nav.record({ title: event.title }) }, h("span.dot"), "Record")));
+    }));
+  }
+
   const search = h("input", {
     type: "search", placeholder: "Search meetings", "aria-label": "Search meetings", spellcheck: "false",
-    oninput: () => { state.query = search.value; refresh(); },
+    oninput: () => { state.query = search.value; refresh(); drawCalendar(); },
   });
   search.value = state.query;
 
-  const record = h("button.primary", { type: "button", title: "Record a meeting (Ctrl+R)", onclick: nav.record },
+  const record = h("button.primary", { type: "button", title: "Record a meeting (Ctrl+R)", onclick: () => nav.record() },
     h("span.dot"), "Record");
 
   const scroller = h("main.scroll", {},
@@ -82,19 +111,21 @@ export function home(nav) {
         h("div.home-actions", {},
           h("button.secondary", { type: "button", title: "New note (Ctrl+N)", onclick: () => nav.open(null) }, icon("plus"), "New note"),
           record)),
+      coming,
       h("label.search", {}, icon("search"), search),
       list));
 
   // While recording, a bar that leads back to the note.
   const time = h("span.clock");
   const dock = h("div.dock", {},
-    h("button.pill", { type: "button", onclick: nav.record }, h("span.dot.live"), time, "Back to your note"));
+    h("button.pill", { type: "button", onclick: () => nav.record() }, h("span.dot.live"), time, "Back to your note"));
   const drawDock = () => {
     dock.hidden = !state.recording;
     record.hidden = Boolean(state.recording);
     if (state.recording) time.textContent = clock(Date.now() / 1000 - state.recording.started);
   };
   const ticking = setInterval(drawDock, 500);
+  const calendarTicking = setInterval(loadCalendar, 60e3);
   drawDock();
 
   const move = (step) => {
@@ -108,14 +139,15 @@ export function home(nav) {
     el: h("div.page", {}, h("header.bar", {}, h("span.name", {}, "Omascribe"), h("span.bar-end", {},
       h("button.quiet.square", { type: "button", title: "Settings (Ctrl+,)", "aria-label": "Settings", onclick: nav.settings }, icon("settings")), themeButton())), scroller, dock),
     async ready() {
+      loadCalendar();
       await refresh();
       scroller.scrollTop = state.homeScroll;
       list.querySelector(`[data-id="${CSS.escape(state.lastOpened ?? "")}"]`)?.focus({ preventScroll: true });
     },
     leave: async () => { state.homeScroll = scroller.scrollTop; return true; },
-    destroy: () => clearInterval(ticking),
+    destroy: () => { clearInterval(ticking); clearInterval(calendarTicking); },
     on(event) {
-      if (event.type === "recording") drawDock();
+      if (event.type === "recording") { drawDock(); drawCalendar(); }
       if (["recording", "jobs", "finished"].includes(event.type)) refresh();
     },
     keys: {
@@ -132,9 +164,9 @@ export function home(nav) {
           refresh();
         };
       },
-      Escape: () => { search.value = state.query = ""; refresh(); search.focus(); },
+      Escape: () => { search.value = state.query = ""; refresh(); drawCalendar(); search.focus(); },
       search: () => search.select(),
-      record: nav.record,
+      record: () => nav.record(),
     },
   };
 }
