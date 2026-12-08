@@ -123,6 +123,12 @@ h1 { font: 400 36px/1.15 var(--serif); letter-spacing: -0.015em; text-wrap: bala
 .row-job { flex-wrap: wrap; row-gap: 4px; }
 .row-job:hover { background: none; }
 .row-actions { flex-basis: 100%; display: flex; margin-left: -10px; }
+.coming { margin-bottom: 26px; }
+.coming h2 { font: 500 14px/1.4 var(--sans); color: var(--ink-2); margin-bottom: 6px; }
+.row-event { align-items: center; }
+.row-event:hover { background: none; }
+.row-buttons { flex: none; display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.row-buttons .secondary { height: 34px; padding: 0 14px; display: inline-flex; align-items: center; gap: 8px; }
 .recording-text { color: var(--record); }
 .empty { margin-top: 32px; color: var(--ink-2); }
 
@@ -183,6 +189,9 @@ select:hover { background: var(--hover); }
 .text { flex: 1; width: 270px; padding: 0 12px; user-select: text; -webkit-user-select: text; }
 .with-button { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .with-button .secondary { height: 34px; padding: 0 14px; flex: none; }
+.calendars { display: flex; flex-direction: column; gap: 8px; width: 340px; }
+.calendars > .with-button { justify-content: space-between; }
+.calendars .text { flex: 1; min-width: 0; }
 .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
 .switch { appearance: none; -webkit-appearance: none; width: 42px; height: 25px; border-radius: 13px; background: var(--ink-2); position: relative; transition: background 120ms; }
 .switch::before { content: ""; position: absolute; top: 3px; left: 3px; width: 19px; height: 19px; border-radius: 50%; background: var(--page); transition: transform 120ms; }
@@ -234,6 +243,7 @@ dialog .primary { padding: 0 16px; }
   .setting { flex-wrap: wrap; }
   .setting > :last-child { max-width: 100%; }
   .setting > .with-button { width: 100%; justify-content: space-between; }
+  .calendars { width: 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {

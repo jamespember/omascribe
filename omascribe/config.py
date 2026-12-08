@@ -4,8 +4,8 @@ import os
 import tempfile
 import yaml
 from pathlib import Path
-from typing import Dict, Any, Optional
-from dataclasses import dataclass, asdict
+from typing import Dict, Any, List, Optional
+from dataclasses import dataclass, asdict, field as dataclass_field
 
 from .logger import get_logger
 
@@ -64,6 +64,13 @@ class AppConfig:
     mic_device: str = ""
     system_device: str = ""  # Output sink whose monitor we record from
     recording_retention_days: int = 0  # Retained for config compatibility; cleanup is now explicit only
+    # The background watcher (omascribe-watch) offers to record when your
+    # camera turns on, and when a meeting in your calendars is about to start.
+    camera_prompt: bool = False
+    # Private iCal (.ics) addresses of your calendars.
+    calendar_urls: List[str] = dataclass_field(default_factory=list)
+    # Minutes before a calendar meeting to offer recording (-1 = don't).
+    calendar_remind_minutes: int = 1
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert config to dictionary."""
@@ -212,6 +219,15 @@ def validate_config(config: AppConfig) -> tuple[bool, Optional[str]]:
         return False, "Invalid auto_stop_minutes: expected a whole number of minutes (0 = off)"
     if not isinstance(config.live_transcription, bool):
         return False, "Invalid live_transcription: expected true or false"
+    if not isinstance(config.camera_prompt, bool):
+        return False, "Invalid camera_prompt: expected true or false"
+    if not isinstance(config.calendar_urls, list) or not all(
+            isinstance(url, str) and url.split("://", 1)[0] in ("https", "http", "webcal") and "://" in url
+            for url in config.calendar_urls):
+        return False, "Invalid calendar_urls: expected a list of calendar (.ics) addresses"
+    if (not isinstance(config.calendar_remind_minutes, int) or isinstance(config.calendar_remind_minutes, bool)
+            or config.calendar_remind_minutes < -1):
+        return False, "Invalid calendar_remind_minutes: expected minutes before the meeting (-1 = off)"
     if config.live_engine not in ("local", "assemblyai"):
         return False, f"Invalid live_engine: {config.live_engine}. Must be one of ['local', 'assemblyai']"
     if config.live_local_model not in ("small", "large"):

@@ -4,6 +4,10 @@ textual>=0.50.0
 openai-whisper>=20231117
 pyyaml>=6.0
 
+# Calendar reminders
+icalendar>=6.0
+recurring-ical-events>=3.0
+
 # Cloud AI providers (optional in pyproject.toml, required here for the bundled setup scripts)
 openai>=1.0.0
 anthropic>=0.18.0

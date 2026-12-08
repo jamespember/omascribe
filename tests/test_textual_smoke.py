@@ -221,7 +221,7 @@ async def test_import_recording_opens_picker_and_hands_file_to_pipeline(tmp_path
     app.config.recordings_dir = str(recordings_dir)
 
     handoffs = []
-    app.process_recording = lambda path, meeting_title=None, user_notes="": handoffs.append(path)
+    app.process_recording = lambda path, meeting_title=None, user_notes="", **_: handoffs.append(path)
 
     async with app.run_test() as pilot:
         await pilot.pause()
@@ -237,9 +237,9 @@ async def test_import_recording_opens_picker_and_hands_file_to_pipeline(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_import_recording_disabled_while_processing(tmp_path, monkeypatch):
-    """check_action should hide the import binding once a pipeline is running,
-    the same way it hides start_recording."""
+async def test_recording_and_import_allowed_while_processing(tmp_path, monkeypatch):
+    """Processing queues up, so recording and importing stay available while a
+    pipeline runs; only a running recording hides them."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
 
@@ -247,11 +247,13 @@ async def test_import_recording_disabled_while_processing(tmp_path, monkeypatch)
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app.check_action("import_recording", ()) is True
-        app.is_processing = True
-        assert app.check_action("import_recording", ()) is False
-        app.is_processing = False
+        app._processing = 1
+        assert app.check_action("import_recording", ()) is True
+        assert app.check_action("start_recording", ()) is True
+        app._processing = 0
         app.is_recording = True
         assert app.check_action("import_recording", ()) is False
+        assert app.check_action("start_recording", ()) is False
         app.exit()
 
 

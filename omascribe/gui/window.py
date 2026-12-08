@@ -116,6 +116,10 @@ class Api:
     def recording(self) -> dict | None:
         return self._controller.recording()
 
+    @slow
+    def calendar(self) -> dict:
+        return self._controller.calendar()
+
     def live_lines(self) -> list:
         return self._controller.live_lines()
 
@@ -407,7 +411,7 @@ class Application(Gtk.Application):
         args = parse_args(command_line.get_arguments()[1:])
         self.activate()
         if args.record:
-            self.window.go({"to": "record"})
+            self.window.go({"to": "record", "title": args.title or ""})
         elif args.settings:
             self.window.go({"to": "settings"})
         elif args.open:
@@ -433,6 +437,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     where.add_argument("--record", action="store_true", help="start recording a meeting (or show the one being recorded)")
     where.add_argument("--settings", action="store_true", help="show the settings")
     where.add_argument("--open", metavar="NOTE", help="show a meeting, given its Markdown file")
+    parser.add_argument("--title", help="with --record: the title for a new note, such as the meeting's name")
     parser.add_argument("--dev", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 

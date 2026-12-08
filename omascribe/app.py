@@ -1050,7 +1050,11 @@ class OmascribeApp(App):
         self.recorder: Optional[AudioRecorder] = None
         self._build_pipeline()
         self.is_recording = False
-        self.is_processing = False
+        # Recordings waiting for or in processing. One at a time goes through
+        # the pipeline, so the next meeting can be recorded meanwhile.
+        self._processing = 0
+        self._processing_lock = threading.Lock()
+        self._pipeline_lock = threading.Lock()
         self.timer_interval = None
         # Refreshes the "audio sources" panel in the recording view so
         # the user can see in real time which apps are routing to the
@@ -1303,6 +1307,14 @@ class OmascribeApp(App):
         if event.input.id == "search-input":
             self.filter_meetings(event.value)
 
+    @property
+    def is_processing(self) -> bool:
+        return self._processing > 0
+
+    def _write_idle_status(self) -> None:
+        """Not recording: say whether a recording is still being processed."""
+        self._write_desktop_status("processing" if self.is_processing else "ready")
+
     def _write_desktop_status(self, state: str, duration: str = "") -> None:
         """Publish optional desktop state without affecting recording."""
         try:
@@ -1313,22 +1325,21 @@ class OmascribeApp(App):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         """Control which actions are available based on recording state."""
         if action == "start_recording":
-            return not self.is_recording and not self.is_processing
+            # Processing queues up, so a new meeting can start meanwhile.
+            return not self.is_recording
         elif action == "import_recording":
-            # Same as start_recording: don't allow starting a new pipeline
-            # while one is already running.
-            return not self.is_recording and not self.is_processing
+            return not self.is_recording
         elif action in ["stop_recording", "cancel_recording", "keep_recording"]:
             return self.is_recording
         elif action == "retry_job":
             job_item = self._highlighted_job_item()
             if job_item is None or job_item.job["state"] == jobs.RUNNING:
                 return False
-            return not self.is_recording and not self.is_processing
+            return not self.is_recording
         elif action == "audio_test":
             # Hide from the footer while recording — running the test mid-meeting
             # would fight the recorder for the same source.
-            return not self.is_recording and not self.is_processing
+            return not self.is_recording
         elif self.is_recording and action in {
             "open_in_editor", "copy_to_clipboard", "copy_path", "show_in_folder",
             "delete_meeting", "edit_title", "view_transcript", "manage_tags",
@@ -1584,8 +1595,8 @@ class OmascribeApp(App):
         this lets the transcribe/summarise pipeline run on them without a
         workaround. Feature suggested by @vVasile29 in #14.
         """
-        if self.is_recording or self.is_processing:
-            self.notify("Wait for the current recording to finish", severity="warning")
+        if self.is_recording:
+            self.notify("Stop the current recording first", severity="warning")
             return
 
         recordings_dir = Path(self.config.recordings_dir).expanduser()
@@ -1609,21 +1620,13 @@ class OmascribeApp(App):
             if selected_path is None:
                 return
             logger.info(f"Importing recording: {selected_path}")
-            self.is_processing = True
-            self.refresh_bindings()
-            self._write_desktop_status("processing")
             self.notify("Processing imported recording…", severity="information")
-            # process_recording is @work(exclusive=True, thread=True) so this
-            # returns immediately and the pipeline runs in the background.
-            self.process_recording(str(selected_path), meeting_title=None, user_notes="")
+            self._queue_processing(str(selected_path), None, "")
 
         self.push_screen(ImportPickerScreen(audio_files, self.config.recordings_dir), on_file_selected)
 
     def action_start_recording(self) -> None:
         """Start recording and switch to full-screen recording view."""
-        if self.is_processing:
-            self.notify("Wait for the current recording to finish processing", severity="warning")
-            return
         logger.info(
             f"action_start_recording: mode={self.config.recording_mode}, "
             f"mic_device={self.config.mic_device!r}, "
@@ -1711,7 +1714,7 @@ class OmascribeApp(App):
                         logger.exception("Failed to clean up recorder after UI startup error")
                 self.notify(f"Failed to start recording: {e}", severity="error")
                 self.is_recording = False
-                self._write_desktop_status("ready")
+                self._write_idle_status()
                 notify_desktop("Recording could not start. Open the app for details.", urgency="critical")
                 # Restore main panels if something failed
                 try:
@@ -1753,7 +1756,7 @@ class OmascribeApp(App):
             self.recording_start_time = None
             logger.info("Recording cancelled successfully")
             
-            self._write_desktop_status("ready")
+            self._write_idle_status()
             
             # Remove recording view
             try:
@@ -1776,7 +1779,7 @@ class OmascribeApp(App):
         except Exception as e:
             logger.error(f"Failed to cancel recording: {e}", exc_info=True)
             self.notify(f"Failed to cancel recording: {e}", severity="error")
-            self._write_desktop_status("ready")
+            self._write_idle_status()
             notify_desktop("Recording could not be cancelled cleanly. Open the app for details.", urgency="critical")
     
     def action_stop_recording(self) -> None:
@@ -1848,9 +1851,6 @@ class OmascribeApp(App):
                         glyph="󰍭",
                     )
 
-                self.is_processing = True
-                self._write_desktop_status("processing")
-                self._set_processing_stage("󰄬  Preparing transcription…")
                 
                 # Remove recording view
                 try:
@@ -1867,9 +1867,9 @@ class OmascribeApp(App):
                 self.refresh_bindings()
                 
                 # Process in background
-                self.notify("Processing recording...", severity="information")
+                self.notify("Processing recording... You can record the next meeting now.", severity="information")
                 notify_desktop("Recording stopped. Transcription is processing.", glyph="󰄬")
-                self.process_recording(audio_path, meeting_title, user_notes, trim_after=stopped.trim_after)
+                self._queue_processing(audio_path, meeting_title, user_notes, trim_after=stopped.trim_after)
                 
             except Exception as e:
                 logger.error(f"Failed to stop recording: {e}", exc_info=True)
@@ -1881,9 +1881,8 @@ class OmascribeApp(App):
                         timeout=15,
                     )
                 self.is_recording = False
-                self.is_processing = False
                 self.recording_start_time = None
-                self._write_desktop_status("ready")
+                self._write_idle_status()
                 try:
                     self.query_one(RecordingView).remove()
                 except Exception:
@@ -1895,7 +1894,19 @@ class OmascribeApp(App):
                 self.refresh_bindings()
                 notify_desktop("Recording could not be stopped. Open the app for details.", urgency="critical")
     
-    @work(exclusive=True, thread=True)
+    def _queue_processing(self, audio_path: str, meeting_title: Optional[str], user_notes: str,
+                          trim_after: Optional[float] = None) -> None:
+        """Process a recording in the background, after any before it."""
+        with self._processing_lock:
+            self._processing += 1
+            waiting = self._processing > 1
+        self._set_processing_stage("󰄬  Waiting for the previous recording…" if waiting else "󰄬  Preparing transcription…")
+        if not self.is_recording:
+            self._write_desktop_status("processing")
+        self.refresh_bindings()
+        self.process_recording(audio_path, meeting_title, user_notes, trim_after=trim_after)
+
+    @work(exclusive=False, thread=True, group="processing")
     def process_recording(self, audio_path: str, meeting_title: Optional[str] = None, user_notes: str = "",
                           trim_after: Optional[float] = None) -> None:
         """Process recording in background thread.
@@ -1915,10 +1926,11 @@ class OmascribeApp(App):
                                   severity="information")
 
         try:
-            done = self.pipeline.process(
-                audio_path, meeting_title, user_notes, trim_after=trim_after,
-                on_stage=on_stage, on_transcribed=on_transcribed,
-            )
+            with self._pipeline_lock:  # one recording at a time; the rest wait here
+                done = self.pipeline.process(
+                    audio_path, meeting_title, user_notes, trim_after=trim_after,
+                    on_stage=on_stage, on_transcribed=on_transcribed,
+                )
             if done.ai_error:
                 self.call_from_thread(self.notify, f"⚠ Note created but {done.ai_error}", severity="warning")
                 self.call_from_thread(self.notify, "Check ~/.config/omascribe/errors.log for details", severity="warning")
@@ -1932,10 +1944,13 @@ class OmascribeApp(App):
             self.call_from_thread(self.notify, f"Error processing: {e}", severity="error")
             notify_desktop("Processing failed. Click to open the app and check the private log.", urgency="critical")
         finally:
-            self._write_desktop_status("ready")
-            self.is_processing = False
+            with self._processing_lock:
+                self._processing -= 1
+            if not self.is_recording:
+                self._write_idle_status()
             try:
-                self.call_from_thread(self._set_processing_stage, "")
+                if not self.is_processing:
+                    self.call_from_thread(self._set_processing_stage, "")
                 self.call_from_thread(self.refresh_jobs)
                 self.call_from_thread(self.refresh_bindings)
             except Exception:
@@ -1946,8 +1961,8 @@ class OmascribeApp(App):
         job_item = self._highlighted_job_item()
         if job_item is None or job_item.job["state"] == jobs.RUNNING:
             return
-        if self.is_recording or self.is_processing:
-            self.notify("Wait for the current recording to finish", severity="warning")
+        if self.is_recording:
+            self.notify("Stop the current recording first", severity="warning")
             return
         job = job_item.job
         audio_path = job.get("audio_path", "")
@@ -1955,11 +1970,8 @@ class OmascribeApp(App):
             self.notify(f"Audio file no longer exists: {audio_path}", severity="error")
             return
         logger.info(f"Retrying transcription: {audio_path}")
-        self.is_processing = True
-        self.refresh_bindings()
-        self._write_desktop_status("processing")
         self.notify("Retrying transcription…", severity="information")
-        self.process_recording(audio_path, job.get("title") or None, job.get("user_notes") or "")
+        self._queue_processing(audio_path, job.get("title") or None, job.get("user_notes") or "")
 
     def _dismiss_job(self, job_item: JobListItem) -> None:
         if job_item.job["state"] == jobs.RUNNING:
@@ -2261,7 +2273,7 @@ class OmascribeApp(App):
         Disabled while a real recording is in flight so the test capture
         can't fight the meeting capture for the same source.
         """
-        if self.is_recording or self.is_processing:
+        if self.is_recording:
             self.notify("Stop the current recording before running the audio test.",
                         severity="warning")
             return

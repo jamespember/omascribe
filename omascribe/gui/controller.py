@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from .. import jobs
+from .. import calendars, jobs
 from ..config import AppConfig, load_config, validate_config
 from ..desktop import clear_status, notify_desktop, read_status, write_status
 from ..live_transcriber import prefetch_model
@@ -155,6 +155,19 @@ class Controller:
         job = next((j for j in jobs.list_jobs() if j.get("audio_path") == note["audio"]), None) if note["audio"] else None
         note["job"] = self._job(job)
         return note
+
+    def calendar(self) -> dict:
+        """Today's meetings from the calendars in the settings, not over yet."""
+        urls = load_config().calendar_urls
+        if not urls:
+            return {"events": [], "problems": []}
+        try:
+            found = calendars.upcoming(urls)
+        except ImportError:
+            return {"events": [], "problems": ["Calendars need icalendar. Run integrations/desktop/install.sh."]}
+        today = datetime.now().astimezone().date()
+        events = [e for e in found["events"] if e.starts.astimezone().date() <= today]
+        return {"events": calendars.as_page(events), "problems": found["problems"]}
 
     @staticmethod
     def _job(job: Optional[dict]) -> Optional[dict]:
