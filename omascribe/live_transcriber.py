@@ -558,7 +558,8 @@ class LiveTranscriber:
     """Transcribe the recording's legs as they are captured.
 
     ``on_update()`` fires (from worker threads) whenever the transcript
-    changes; call :meth:`lines` for a snapshot. ``on_status(message,
+    changes; call :meth:`lines` for a snapshot. ``on_speech(speaker)``
+    fires when a leg recognises words, with that leg's speaker. ``on_status(message,
     severity)`` reports problems worth showing the user.
     """
 
@@ -569,12 +570,14 @@ class LiveTranscriber:
         on_update: Callable[[], None] = lambda: None,
         on_status: Callable[[str, str], None] = lambda message, severity: None,
         sidecar: Optional[Path] = None,
+        on_speech: Callable[[Optional[str]], None] = lambda speaker: None,
         capture_cmd: Callable[[Optional[str]], Optional[list[str]]] = capture_cmd,
     ):
         self.backend = backend
         self.legs = legs
         self.on_update = on_update
         self.on_status = on_status
+        self.on_speech = on_speech
         self.sidecar = sidecar
         self.capture_cmd = capture_cmd
         self.stopping = threading.Event()
@@ -646,6 +649,8 @@ class LiveTranscriber:
             if final:
                 self._write_sidecar()
         try:
+            if text:
+                self.on_speech(self.legs[leg].speaker)
             self.on_update()
         except Exception as exc:  # noqa: BLE001 - never let UI errors kill a leg
             logger.debug(f"live: update callback failed: {exc}")

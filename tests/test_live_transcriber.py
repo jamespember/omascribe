@@ -150,6 +150,16 @@ def test_turns_are_upserted_and_only_finals_reach_the_sidecar(tmp_path):
     assert sidecar.read_text() == "**[00:00] Them:** Morning.\n\n**[00:02] You:** So the plan is to ship.\n"
 
 
+def test_recognised_words_report_their_speaker():
+    heard = []
+    live = LiveTranscriber([LiveLeg("You", None), LiveLeg("Them", "sink.monitor")], assemblyai_backend("k"),
+                           on_speech=heard.append)
+    live.make_stream(1, 1, offset=0.0).handle_message(json.loads(turn(0, "Morning.", start_ms=0)))
+    live.make_stream(0, 1, offset=0.0).handle_message(json.loads(turn(0, "", end=True)))  # no words
+    live.make_stream(0, 1, offset=0.0).handle_message(json.loads(turn(1, "Hi.", start_ms=0)))
+    assert heard == ["Them", "You"]
+
+
 def test_empty_turns_are_hidden():
     live = LiveTranscriber([LiveLeg(None, None)], assemblyai_backend("k"))
     stream = live.make_stream(0, 1, offset=0.0)

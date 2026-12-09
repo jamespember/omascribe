@@ -76,6 +76,48 @@ def test_any_leg_keeps_the_meeting_alive():
     assert det.silent_for(t) < 0.5
 
 
+def test_after_the_far_end_has_spoken_the_room_does_not_keep_a_call_alive():
+    """The call ends; the mic keeps hearing typing and voices in the room."""
+    det = SilenceDetector(0.0, far_leg="system")
+    t = 0.0
+    for i in range(300):  # 30 s of call: both sides talking
+        det.feed("mic", 0.15 if i % 3 else 0.02, t)
+        det.feed("system", 0.2 if i % 3 else 0.0, t)
+        t += TICK
+    call_end = t
+    for i in range(3000):  # 5 min after the call: room sounds on the mic, nothing on system
+        det.feed("mic", 0.15 if i % 50 < 10 else 0.006, t)
+        det.feed("system", 0.0, t)
+        t += TICK
+    det.activity(t, "mic")  # a live transcript turn from the mic
+    assert det.last_activity < call_end + 1  # the far end's last words, not the room
+    assert det.silent_for(t) == pytest.approx(300, abs=1)
+    det.activity(t, "system")  # the other side speaks again
+    assert det.silent_for(t) == 0
+
+
+def test_mic_still_counts_when_the_far_end_never_spoke():
+    """An in-person meeting recorded in combined mode: the system leg stays silent."""
+    det = SilenceDetector(0.0, far_leg="system")
+    t = 0.0
+    for i in range(300):
+        det.feed("mic", 0.15 if i % 3 else 0.02, t)
+        det.feed("system", 0.0, t)
+        t += TICK
+    assert det.silent_for(t) < 0.5
+    det.activity(t + 60, "mic")
+    assert det.silent_for(t + 60) == 0
+
+
+def test_a_key_press_counts_even_after_the_call():
+    det = SilenceDetector(0.0, far_leg="system")
+    run(det, "system", speech(5), 0.0)
+    det.activity(200.0, "mic")
+    assert det.silent_for(200.0) > 190
+    det.activity(200.0)
+    assert det.silent_for(200.0) == 0
+
+
 def test_digitally_silent_system_leg_stays_silent():
     det = SilenceDetector(0.0)
     t = run(det, "system", [0.0] * 300 + [0.004] * 50, 0.0)  # dither, not sound

@@ -12,6 +12,11 @@ Design notes
   pause between words pulls it back down and a fan or hum is absorbed.
 - One loud chunk (a click, a bumped desk) is not activity: a leg needs
   several chunks above its threshold within a second.
+- On a call (combined mode) the far end is the system leg. Once it has had
+  sound, only it keeps the recording alive: after the call ends the mic keeps
+  hearing the room (typing, someone nearby), which on a real recording held
+  a 5-minute auto-stop open for half an hour. A recording where the far end
+  never spoke (an in-person meeting) still goes by the mic.
 - Failure is biased toward recording on. A noisy room, a dead meter, or no
   meter at all means "not silent", never a false stop.
 - After an automatic stop the trailing silence is cut from the WAV: it is
@@ -69,22 +74,37 @@ class SilenceDetector:
     """Tracks when any leg last had sound. Thread-safe: meters feed it from
     their own threads, the UI reads it on its timer."""
 
-    def __init__(self, now: float):
+    def __init__(self, now: float, far_leg: Optional[str] = None):
         self._lock = threading.Lock()
         self._legs: dict[str, _Leg] = {}
         self.started = now
         self.last_activity = now
+        # The leg carrying the other side of a call; None when there's no call.
+        self.far_leg = far_leg
+        self.far_heard = False
 
     def feed(self, leg: str, level: float, now: float) -> None:
         with self._lock:
             state = self._legs.setdefault(leg, _Leg())
             if state.feed(level, now):
-                self.last_activity = now
+                self._active(leg, now)
 
-    def activity(self, now: float) -> None:
-        """Something else showed the meeting is alive (a key, a live transcript turn)."""
+    def activity(self, now: float, leg: Optional[str] = None) -> None:
+        """Something else showed the meeting is alive: a key or click
+        (``leg`` None, always counts) or a live transcript turn from ``leg``."""
         with self._lock:
-            self.last_activity = max(self.last_activity, now)
+            self._active(leg, now)
+
+    def _active(self, leg: Optional[str], now: float) -> None:
+        """Called with the lock held."""
+        if leg is not None and self.far_leg is not None:
+            if leg == self.far_leg:
+                if not self.far_heard:
+                    logger.info(f"auto-stop: far end ({leg}) heard; from now on only it counts as sound")
+                self.far_heard = True
+            elif self.far_heard:
+                return  # the room after the call, not the meeting
+        self.last_activity = max(self.last_activity, now)
 
     def silent_for(self, now: float) -> float:
         """Seconds since the last activity; 0 until any meter has reported."""

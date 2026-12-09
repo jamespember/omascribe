@@ -61,6 +61,28 @@ def test_session_silence_warns_then_stops_with_a_trim_point():
     assert s.stop().trim_after == pytest.approx(610, abs=1)
 
 
+@pytest.mark.parametrize("mode,far", [("combined", "system"), ("mic", None), ("system", None)])
+def test_session_treats_the_system_leg_as_the_far_end_only_in_combined_mode(mode, far):
+    s = RecordingSession(AppConfig(auto_stop_minutes=5, recording_mode=mode), FakeRecorder())
+    s.start()
+    assert s.silence.far_leg == far
+
+
+def test_live_turns_from_the_mic_do_not_hold_a_finished_call_open():
+    s = RecordingSession(AppConfig(auto_stop_minutes=5, recording_mode="combined"), FakeRecorder())
+    s.start()
+    now = time.time()
+    s.started_at = now - 1000
+    s.silence = SilenceDetector(now - 400, far_leg="system")
+    s.silence.feed("mic", 0.01, now - 400)
+    s.live_speech("Them")  # far end heard...
+    s.silence.last_activity = now - 400  # ...400 s ago
+    s.live_speech("You")
+    assert s.check_silence().stop
+    s.live_speech(None)  # a single-leg transcript always counts
+    assert s.check_silence() is None
+
+
 def test_session_warns_once_about_a_meeting_app_on_another_output(monkeypatch):
     streams = [SimpleNamespace(sink="1", application="Zoom", media_name=""),
                SimpleNamespace(sink="1", application="mpv", media_name=""),

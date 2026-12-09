@@ -96,7 +96,9 @@ class RecordingSession:
         self.recorder.start_recording()
         self.started_at = time.time()
         if self.config.auto_stop_minutes > 0:
-            self.silence = SilenceDetector(self.started_at)
+            # In combined mode the system leg is the other side of the call.
+            far = "system" if self.config.recording_mode == "combined" else None
+            self.silence = SilenceDetector(self.started_at, far_leg=far)
 
     def start_monitors(self) -> None:
         """Start the meters and the live transcript. Neither can hurt the recording."""
@@ -241,6 +243,7 @@ class RecordingSession:
             backend = local_backend(self.config.live_local_model)
         self.live = LiveTranscriber(
             legs, backend, on_update=self.live_changed, on_status=self._on_live_status, sidecar=sidecar,
+            on_speech=self.live_speech,
         )
         logger.info(
             f"live: starting engine={self.config.live_engine} model={self.config.live_local_model} "
@@ -249,10 +252,15 @@ class RecordingSession:
         self.live.start()
 
     def live_changed(self) -> None:
-        # Recognised words mean someone is talking, whatever the meters say.
-        if self.silence is not None:
-            self.silence.activity(time.time())
         self._on_live_change()
+
+    def live_speech(self, speaker: Optional[str]) -> None:
+        """Recognised words mean someone is talking, whatever the meters say.
+        Attributed to their leg, so the mic hearing the room after a call
+        doesn't keep it going."""
+        if self.silence is not None:
+            leg = {"You": "mic", "Them": "system"}.get(speaker or "")
+            self.silence.activity(time.time(), leg)
 
     # -- auto-stop -------------------------------------------------------
 
